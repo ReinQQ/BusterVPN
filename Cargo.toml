@@ -13,6 +13,7 @@ version = "1.6.0"
 edition = "2021"
 authors = ["BusterVPN Team"]
 license = "MIT"
+repository = "https://github.com/ReinQQ/BusterVPN"
 
 [workspace.dependencies]
 tokio = { version = "1.40", features = ["full"] }
