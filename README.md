@@ -203,4 +203,9 @@ antivpnv2/
 
 ## License
 
-MIT License. See [LICENSE](LICENSE) for details.
+BusterVPN is licensed under the [MIT License](LICENSE).
+
+### Third-Party Components
+- [sing-box](https://github.com/SagerNet/sing-box) — GNU General Public License v3.0 (GPL-3.0)
+- [Xray-core](https://github.com/XTLS/Xray-core) — Mozilla Public License 2.0 (MPL-2.0)
+- [Wintun](https://www.wintun.net/) — Prebuilt Binary License / GPL-2.0
