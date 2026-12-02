@@ -150,7 +150,7 @@ busterctl service uninstall
 1. **Clone repository and build backend crates:**
    ```bash
    git clone https://github.com/ReinQQ/BusterVPN.git
-   cd BusterVPN/antivpnv2
+   cd BusterVPN
    cargo build --release --workspace
    ```
 
@@ -183,7 +183,7 @@ Binary artifacts are output to `target/release/`:
 ## Project Structure
 
 ```
-antivpnv2/
+BusterVPN/
 ├── Cargo.toml                       # Workspace manifest
 ├── crates/
 │   ├── buster-core/                 # Protocol models, share link parsers, config builders
