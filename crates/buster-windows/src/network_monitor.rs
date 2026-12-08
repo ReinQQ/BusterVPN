@@ -32,7 +32,10 @@ impl NetworkMonitor {
 
             loop {
                 interval.tick().await;
-                let current_gw = find_physical_gateway().ok();
+                let current_gw = tokio::task::spawn_blocking(find_physical_gateway)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
                 let mut last = last_gw_clone.lock().await;
 
                 let changed = match (last.as_ref(), current_gw.as_ref()) {

@@ -36,6 +36,7 @@
     return () => {
       clearTimeout(initialTimeout);
       clearInterval(periodicInterval);
+      vpnStore.destroy();
     };
   });
 </script>

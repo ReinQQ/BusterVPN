@@ -331,18 +331,36 @@ fn find_service_executable() -> Result<PathBuf> {
 }
 
 fn load_profiles() -> Result<Vec<ServerProfile>> {
-    let candidate_paths = [
-        dirs_app_data().join("profiles.dat"),
-        PathBuf::from(r"C:\ProgramData\BusterVPN\profiles.dat"),
+    const MAGIC: &[u8] = b"BVPN1";
+    const PURPOSE: &str = "ProfileStore";
+
+    let candidate_dirs = [
+        dirs_app_data(),
+        PathBuf::from(r"C:\ProgramData\BusterVPN"),
     ];
 
-    for path in &candidate_paths {
-        if path.is_file() {
-            if let Ok(data) = std::fs::read(path) {
-                if let Ok(decrypted) = unprotect(&data, "profile_store") {
+    for dir in &candidate_dirs {
+        let dat_path = dir.join("profiles.dat");
+        if dat_path.is_file() {
+            if let Ok(data) = std::fs::read(&dat_path) {
+                let cipher = if data.starts_with(MAGIC) && data.len() > MAGIC.len() {
+                    &data[MAGIC.len()..]
+                } else {
+                    &data[..]
+                };
+                if let Ok(decrypted) = unprotect(cipher, PURPOSE) {
                     if let Ok(profiles) = serde_json::from_slice::<Vec<ServerProfile>>(&decrypted) {
                         return Ok(profiles);
                     }
+                }
+            }
+        }
+
+        let json_path = dir.join("profiles.json");
+        if json_path.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&json_path) {
+                if let Ok(profiles) = serde_json::from_str::<Vec<ServerProfile>>(&content) {
+                    return Ok(profiles);
                 }
             }
         }

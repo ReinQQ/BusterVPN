@@ -17,6 +17,3 @@ percent-encoding.workspace = true
 regex.workspace = true
 chrono.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
-tokio.workspace = true

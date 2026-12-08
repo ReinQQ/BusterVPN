@@ -47,7 +47,7 @@
     if (!serviceStatus.installed) {
       return { text: 'Требуется установка', cls: 'bg-rose-500/15 text-rose-300 border border-rose-500/30' };
     }
-    return { text: 'Подключение...', cls: 'bg-amber-500/15 text-amber-300 border border-amber-500/30' };
+    return { text: 'Остановлена', cls: 'bg-amber-500/15 text-amber-300 border border-amber-500/30' };
   });
 
   let clientUpdate = $derived(updateStore.clientUpdate);
@@ -108,26 +108,37 @@
     }, 360);
   }
 
-  function handleVersionBadgeClick() {
+  async function persistSettings(patchToastTitle = 'Settings') {
+    if (!vpnStore.settings) return true;
+    try {
+      await api.saveSettings(vpnStore.settings);
+      return true;
+    } catch (e) {
+      toast.error(e?.message || String(e || ''), patchToastTitle);
+      return false;
+    }
+  }
+
+  async function handleVersionBadgeClick() {
     const res = themeStore.registerSecretClick();
     if (res.unlockedNow) {
       emitBadgeSparkles(true);
       toast.success(t('toast.mlp_unlocked'), 'Equestria');
       if (vpnStore.settings && vpnStore.settings.accent_theme !== themeStore.currentThemeId) {
         vpnStore.settings.accent_theme = themeStore.currentThemeId;
-        api.saveSettings(vpnStore.settings);
+        await persistSettings('Equestria');
       }
     } else if (!res.alreadyUnlocked && res.count >= 4 && res.count <= 6) {
       emitBadgeSparkles(false);
     }
   }
 
-  function handleToggleMlpSecretMode(enabled) {
+  async function handleToggleMlpSecretMode(enabled) {
     const val = typeof enabled === 'boolean' ? enabled : enabled?.target?.checked;
     themeStore.setMlpSecretUnlocked(val);
     if (vpnStore.settings && vpnStore.settings.accent_theme !== themeStore.currentThemeId) {
       vpnStore.settings.accent_theme = themeStore.currentThemeId;
-      api.saveSettings(vpnStore.settings);
+      await persistSettings('Equestria');
     }
   }
 
@@ -151,10 +162,16 @@
 
   async function handleToggleServiceAutoConnect(enabled) {
     const val = typeof enabled === 'boolean' ? enabled : enabled?.target?.checked;
+    const prevAuto = serviceStatus.auto_connect;
+    const prevSetting = vpnStore.settings?.auto_connect_service_boot;
     serviceStatus.auto_connect = val;
     if (vpnStore.settings) {
       vpnStore.settings.auto_connect_service_boot = val;
-      await api.saveSettings(vpnStore.settings);
+      if (!(await persistSettings('Windows Service'))) {
+        serviceStatus.auto_connect = prevAuto;
+        vpnStore.settings.auto_connect_service_boot = prevSetting;
+        return;
+      }
     }
     try {
       await api.setServiceAutoConnect(val);
@@ -167,8 +184,12 @@
   async function handleToggleKillSwitch(enabled) {
     if (!vpnStore.settings) return;
     const val = typeof enabled === 'boolean' ? enabled : enabled?.target?.checked;
+    const prev = vpnStore.settings.kill_switch;
     vpnStore.settings.kill_switch = val;
-    await api.saveSettings(vpnStore.settings);
+    if (!(await persistSettings('Kill Switch'))) {
+      vpnStore.settings.kill_switch = prev;
+      return;
+    }
     if (val) {
       toast.warning(t('toast.ks_on'), 'Kill Switch');
     } else {
@@ -179,30 +200,36 @@
   async function handleToggleAutostart(enabled) {
     if (!vpnStore.settings) return;
     const val = typeof enabled === 'boolean' ? enabled : enabled?.target?.checked;
+    const prev = vpnStore.settings.start_with_windows;
     vpnStore.settings.start_with_windows = val;
-    await api.saveSettings(vpnStore.settings);
+    if (!(await persistSettings('Autostart'))) {
+      vpnStore.settings.start_with_windows = prev;
+    }
   }
 
   async function handleToggleMinimizeToTray(enabled) {
     if (!vpnStore.settings) return;
     const val = typeof enabled === 'boolean' ? enabled : enabled?.target?.checked;
+    const prev = vpnStore.settings.minimize_to_tray;
     vpnStore.settings.minimize_to_tray = val;
-    await api.saveSettings(vpnStore.settings);
-  }
-
-  function handleSelectTheme(themeId) {
-    themeStore.setTheme(themeId);
-    if (vpnStore.settings) {
-      vpnStore.settings.accent_theme = themeStore.currentThemeId;
-      api.saveSettings(vpnStore.settings);
+    if (!(await persistSettings('Settings'))) {
+      vpnStore.settings.minimize_to_tray = prev;
     }
   }
 
-  function handleSelectLanguage(lang) {
+  async function handleSelectTheme(themeId) {
+    themeStore.setTheme(themeId);
+    if (vpnStore.settings) {
+      vpnStore.settings.accent_theme = themeStore.currentThemeId;
+      await persistSettings('Theme');
+    }
+  }
+
+  async function handleSelectLanguage(lang) {
     localeStore.setLocale(lang);
     if (vpnStore.settings) {
       vpnStore.settings.language = lang;
-      api.saveSettings(vpnStore.settings);
+      await persistSettings('Language');
     }
   }
 
@@ -217,7 +244,7 @@
       if (res.hasClientUpdate) {
         toast.info(t('settings.client_new_version', { version: res.clientVersion }), 'Update');
       } else {
-        toast.success(`v${updateStore.clientUpdate?.current_version || '1.6.0'}`, 'Up to date');
+        toast.success(`v${updateStore.clientUpdate?.current_version || '1.6.1'}`, 'Up to date');
       }
     } catch (e) {
       toast.error(`${e?.message || e}`, 'Update Check');
@@ -384,6 +411,15 @@
         >
           <Download class="w-3.5 h-3.5" />
           <span>Установить службу</span>
+        </button>
+      {:else if !serviceStatus.running}
+        <button
+          onclick={() => handleManageService('start')}
+          disabled={isServiceOperating}
+          class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-unbounded text-xs font-semibold flex items-center gap-1 transition-all disabled:opacity-50"
+        >
+          <Power class="w-3.5 h-3.5" />
+          <span>Запустить службу</span>
         </button>
       {/if}
     </div>
@@ -666,7 +702,7 @@
             onclick={handleVersionBadgeClick}
             class="relative text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-[var(--accent)]/20 text-[var(--accent)] border border-[var(--accent)]/30 cursor-pointer select-none transition-transform focus:outline-none {badgePulsing ? 'secret-pulse-active' : ''}"
           >
-            v1.6.0-release
+            v1.6.1-release
             {#each badgeSparkles as sp (sp.id)}
               <span
                 class="secret-sparkle-particle absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 text-[11px] font-bold pointer-events-none select-none"

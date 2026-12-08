@@ -1,4 +1,5 @@
 <script>
+  import { onMount } from 'svelte';
   import { vpnStore } from '../stores/vpn.svelte.js';
   import { toast } from '../stores/toast.svelte.js';
   import { t } from '../stores/locale.svelte.js';
@@ -11,6 +12,10 @@
   let autoScroll = $state(true);
   let isCopied = $state(false);
   let logsContainer = $state(null);
+
+  onMount(() => {
+    vpnStore.refreshLogs();
+  });
 
   function getLogText(log) {
     if (!log) return '';
@@ -62,16 +67,20 @@
     }
   });
 
-  function handleCopyLogs() {
+  async function handleCopyLogs() {
     const text = filteredLogs
       .map((item) => `[${item.log.timestamp || ''}] [${item.level.toUpperCase()}] [${item.stream}] ${item.msg}`)
       .join('\n');
-    navigator.clipboard.writeText(text);
-    isCopied = true;
-    toast.success(t('toast.copied'), 'Logs');
-    setTimeout(() => {
-      isCopied = false;
-    }, 1500);
+    try {
+      await navigator.clipboard.writeText(text);
+      isCopied = true;
+      toast.success(t('toast.copied'), 'Logs');
+      setTimeout(() => {
+        isCopied = false;
+      }, 1500);
+    } catch (e) {
+      toast.error(e?.message || String(e || ''), 'Logs');
+    }
   }
 
   function handleClearLogs() {

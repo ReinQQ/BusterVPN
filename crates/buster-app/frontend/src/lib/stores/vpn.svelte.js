@@ -1,7 +1,8 @@
 import { api } from '../api.js';
 import { ConnectionStatus } from '../types.js';
 import { themeStore } from './theme.svelte.js';
-import { localeStore } from './locale.svelte.js';
+import { localeStore, t } from './locale.svelte.js';
+import { toast } from './toast.svelte.js';
 
 class VpnStore {
   status = $state(ConnectionStatus.Disconnected);
@@ -21,7 +22,10 @@ class VpnStore {
   speedHistory = $state([]); // Rolling 60-second window: Array<{ time: number, down: number, up: number }>
 
   timerInterval = null;
-  metricsInterval = null;
+  statusPollInterval = null;
+  logsPollInterval = null;
+  unlistenStatus = null;
+  isTransitioning = false;
 
   get isConnected() {
     return this.status === ConnectionStatus.Connected;
@@ -60,24 +64,46 @@ class VpnStore {
   }
 
   async init() {
+    this.destroy();
     await this.refreshStatus();
     await this.refreshProfiles();
     await this.refreshSubscriptions();
     await this.refreshSettings();
     await this.refreshIpInfo();
+    await this.refreshLogs();
     this.startLogsPolling();
     this.startStatusPolling();
     this.listenToTauriEvents();
+  }
+
+  destroy() {
+    this.stopTimers();
+    if (this.statusPollInterval) {
+      clearInterval(this.statusPollInterval);
+      this.statusPollInterval = null;
+    }
+    if (this.logsPollInterval) {
+      clearInterval(this.logsPollInterval);
+      this.logsPollInterval = null;
+    }
+    if (typeof this.unlistenStatus === 'function') {
+      this.unlistenStatus();
+      this.unlistenStatus = null;
+    }
   }
 
   async listenToTauriEvents() {
     try {
       if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
         const { listen } = await import('@tauri-apps/api/event');
-        await listen('vpn-status-changed', async () => {
+        if (typeof this.unlistenStatus === 'function') {
+          this.unlistenStatus();
+        }
+        this.unlistenStatus = await listen('vpn-status-changed', async () => {
           await this.refreshStatus();
           await this.refreshProfiles();
           await this.refreshIpInfo();
+          await this.refreshLogs();
         });
       }
     } catch (e) {
@@ -86,18 +112,25 @@ class VpnStore {
   }
 
   startStatusPolling() {
-    setInterval(async () => {
+    if (this.statusPollInterval) clearInterval(this.statusPollInterval);
+    this.statusPollInterval = setInterval(async () => {
+      if (this.isTransitioning) return;
       try {
         const prevStatus = this.status;
         const newStatus = await api.getStatus();
+        if (this.isTransitioning) return;
         if (prevStatus !== newStatus) {
           this.status = newStatus;
           if (newStatus === ConnectionStatus.Connected && !this.timerInterval) {
             this.startTimers();
             this.refreshIpInfo();
-          } else if (newStatus === ConnectionStatus.Disconnected && this.timerInterval) {
+          } else if (newStatus !== ConnectionStatus.Connected && this.timerInterval) {
             this.stopTimers();
             this.refreshIpInfo();
+          }
+          if (newStatus === ConnectionStatus.Error) {
+            await this.refreshLogs();
+            toast.error(t('toast.conn_failed') || 'Туннель аварийно завершился', 'BusterVPN');
           }
         }
       } catch (e) {
@@ -219,6 +252,7 @@ class VpnStore {
       throw new Error('NO_PROFILES_AVAILABLE');
     }
 
+    this.isTransitioning = true;
     this.status = ConnectionStatus.Connecting;
     try {
       await api.connectTunnel(targetId || null);
@@ -226,22 +260,30 @@ class VpnStore {
       this.status = ConnectionStatus.Connected;
       this.startTimers();
       this.refreshIpInfo();
+      this.refreshLogs();
     } catch (e) {
       this.status = ConnectionStatus.Disconnected;
+      await this.refreshLogs();
       throw e;
+    } finally {
+      this.isTransitioning = false;
     }
   }
 
   async disconnect() {
+    this.isTransitioning = true;
     this.status = ConnectionStatus.Disconnecting;
     try {
       await api.disconnectTunnel();
       this.status = ConnectionStatus.Disconnected;
       this.stopTimers();
       this.refreshIpInfo();
+      this.refreshLogs();
     } catch (e) {
       this.status = ConnectionStatus.Disconnected;
       throw e;
+    } finally {
+      this.isTransitioning = false;
     }
   }
 
@@ -318,18 +360,27 @@ class VpnStore {
     this.speedHistory = [];
   }
 
+  async refreshLogs() {
+    try {
+      const rawLogs = await api.getRecentLogs();
+      if (Array.isArray(rawLogs)) {
+        // Enforce strict ring buffer (max 400 entries)
+        this.recentLogs = rawLogs.length > 400 ? rawLogs.slice(-400) : rawLogs;
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
   startLogsPolling() {
-    setInterval(async () => {
-      try {
-        if (this.isConnected) {
-          const rawLogs = await api.getRecentLogs();
-          if (Array.isArray(rawLogs)) {
-            // Enforce strict ring buffer (max 400 entries)
-            this.recentLogs = rawLogs.length > 400 ? rawLogs.slice(-400) : rawLogs;
-          }
-        }
-      } catch (e) {
-        // ignore in polling
+    if (this.logsPollInterval) clearInterval(this.logsPollInterval);
+    this.logsPollInterval = setInterval(async () => {
+      if (
+        this.status === ConnectionStatus.Connected ||
+        this.status === ConnectionStatus.Connecting ||
+        this.status === ConnectionStatus.Error
+      ) {
+        await this.refreshLogs();
       }
     }, 2000);
   }

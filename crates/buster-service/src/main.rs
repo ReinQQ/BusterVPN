@@ -123,10 +123,16 @@ impl ServiceContext {
 
     async fn do_connect(&self, params: ConnectTunnelParams) -> Result<()> {
         let mut st = self.state.lock().await;
-        if st.status == ConnectionStatus::Connected || st.status == ConnectionStatus::Error {
-            drop(st);
-            self.do_disconnect().await;
-            st = self.state.lock().await;
+        match st.status {
+            ConnectionStatus::Connected | ConnectionStatus::Error => {
+                drop(st);
+                self.do_disconnect().await;
+                st = self.state.lock().await;
+            }
+            ConnectionStatus::Connecting | ConnectionStatus::Disconnecting => {
+                bail!("Cannot connect: tunnel is currently {:?}", st.status);
+            }
+            ConnectionStatus::Disconnected | ConnectionStatus::Faulted => {}
         }
 
         st.status = ConnectionStatus::Connecting;
@@ -171,8 +177,20 @@ impl ServiceContext {
 
         // 1. Resolve server host & bypass routes (resolve_server_ipv4 flushes DNS cache first)
         let server_host = &params.server_host;
-        let server_ips = resolve_server_ipv4(server_host)
-            .unwrap_or_else(|_| params.server_ips.clone());
+        let server_ips = match resolve_server_ipv4(server_host) {
+            Ok(ips) => ips,
+            Err(e) => {
+                if !params.server_ips.is_empty() {
+                    params.server_ips.clone()
+                } else if params.tun_enabled || params.kill_switch {
+                    return Err(e).with_context(|| {
+                        format!("Failed to resolve server hostname '{}'", server_host)
+                    });
+                } else {
+                    Vec::new()
+                }
+            }
+        };
 
         if params.tun_enabled {
             let gateway = find_physical_gateway()
@@ -238,11 +256,13 @@ impl ServiceContext {
 
         // 5a. If sidecar config is present, fail fast if xray.exe is missing and verify port readiness before starting sing-box.exe
         let mut sidecar_opt: Option<CoreProcessManager> = None;
+        let mut sidecar_exe_path: Option<PathBuf> = None;
         if let Some(ref sidecar_cfg) = params.sidecar_config {
             let xray_exe = runtime_dir.join("xray.exe");
             if !xray_exe.is_file() {
                 bail!("xray.exe missing in runtime directory");
             }
+            sidecar_exe_path = Some(xray_exe.clone());
 
             let sidecar_port = serde_json::from_str::<serde_json::Value>(sidecar_cfg)
                 .ok()
@@ -314,9 +334,17 @@ impl ServiceContext {
 
         // 6. Firewall Kill Switch
         if params.kill_switch {
-            self.kill_switch
-                .enable(Some(&core_exe), &server_ips)
-                .context("Failed to enable Windows Firewall Kill Switch")?;
+            if let Err(e) = self.kill_switch.enable_with_sidecar(
+                Some(&core_exe),
+                sidecar_exe_path.as_deref(),
+                &server_ips,
+            ) {
+                let _ = core.terminate();
+                if let Some(mut sc) = sidecar_opt.take() {
+                    let _ = sc.terminate();
+                }
+                return Err(e).context("Failed to activate Windows Firewall Kill Switch");
+            }
         }
 
         // 7. TUN DNS configuration
@@ -550,7 +578,7 @@ impl ServiceContext {
                     Err(e) => IpcResponse {
                         id: req.id,
                         result: None,
-                        error: Some(e.to_string()),
+                        error: Some(format!("{:#}", e)),
                     },
                 }
             }

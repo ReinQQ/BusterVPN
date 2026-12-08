@@ -84,7 +84,7 @@ impl IpInfoService {
         let direct_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(1500))
             .timeout(Duration::from_millis(2500))
-            .user_agent("BusterVPN-Client/1.6.0")
+            .user_agent("BusterVPN-Client/1.6.1")
             .build()
             .unwrap_or_default();
 
@@ -97,16 +97,27 @@ impl IpInfoService {
             .connect_timeout(Duration::from_millis(1500))
             .timeout(Duration::from_millis(2500))
             .proxy(proxy)
-            .user_agent("BusterVPN-Client/1.6.0")
+            .user_agent("BusterVPN-Client/1.6.1")
             .build()
             .ok()
     }
 
     /// Fetches the current public IP info. If `use_proxy` is true, routes through local proxy first.
     pub async fn fetch_ip_info(&self, use_proxy: bool) -> Result<IpInfo> {
+        self.fetch_ip_info_on_port(use_proxy, None).await
+    }
+
+    /// Fetches the current public IP info using an explicit local HTTP proxy port if provided.
+    pub async fn fetch_ip_info_on_port(
+        &self,
+        use_proxy: bool,
+        http_port: Option<u16>,
+    ) -> Result<IpInfo> {
         if use_proxy {
-            if let Some(proxy_client) = self.build_proxy_client("http://127.0.0.1:10809") {
-                debug!("Attempting IP resolution via local proxy 127.0.0.1:10809");
+            let port = http_port.unwrap_or(10809);
+            let proxy_url = format!("http://127.0.0.1:{}", port);
+            if let Some(proxy_client) = self.build_proxy_client(&proxy_url) {
+                debug!("Attempting IP resolution via local proxy 127.0.0.1:{}", port);
                 match Self::query_providers(&proxy_client).await {
                     Ok(info) => return Ok(info),
                     Err(e) => {
@@ -229,8 +240,8 @@ fn is_private_or_local_ip(ip: &IpAddr) -> bool {
     }
 
     /// Runs IP lookup, DNS leak check, and WebRTC/STUN probe concurrently via tokio::join!.
-    pub async fn fetch_diagnostics(&self, is_connected: bool) -> DiagnosticReport {
-        let ip_fut = self.fetch_ip_info(is_connected);
+    pub async fn fetch_diagnostics(&self, is_connected: bool, http_port: Option<u16>) -> DiagnosticReport {
+        let ip_fut = self.fetch_ip_info_on_port(is_connected, http_port);
         let dns_fut = self.check_dns_leak(is_connected);
         let stun_fut = Self::probe_stun_public_ip();
 

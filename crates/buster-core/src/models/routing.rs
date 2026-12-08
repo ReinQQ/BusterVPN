@@ -43,27 +43,6 @@ impl RoutingRule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoutingOptions {
-    pub bypass_local_networks: bool,
-    pub rules: Vec<RoutingRule>,
-    #[serde(default)]
-    pub split_tunneling: SplitTunnelingConfig,
-    #[serde(default)]
-    pub dns_profile: DnsProfile,
-}
-
-impl Default for RoutingOptions {
-    fn default() -> Self {
-        Self {
-            bypass_local_networks: true,
-            rules: Vec::new(),
-            split_tunneling: SplitTunnelingConfig::default(),
-            dns_profile: DnsProfile::default(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SplitTunnelingConfig {
     #[serde(default)]
@@ -192,16 +171,6 @@ impl SplitTunnelingConfig {
             }
         }
         result
-    }
-
-    /// Returns expanded casing variants for `sing-box` `"process_name"` rules.
-    pub fn expanded_process_names(&self) -> Vec<String> {
-        expand_process_name_variants(&self.normalized_process_names())
-    }
-
-    /// Returns Go/RE2 case-insensitive regex patterns for `sing-box` `"process_path_regex"` rules.
-    pub fn process_path_regexes(&self) -> Vec<String> {
-        build_process_path_regexes(&self.normalized_process_names())
     }
 }
 

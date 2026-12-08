@@ -27,14 +27,6 @@ pub struct SubscriptionUserInfo {
 }
 
 impl SubscriptionUserInfo {
-    pub fn used_bytes(&self) -> i64 {
-        self.uploaded_bytes.max(0) + self.downloaded_bytes.max(0)
-    }
-
-    pub fn is_unlimited(&self) -> bool {
-        self.total_bytes <= 0
-    }
-
     /// Parses values from the `Subscription-Userinfo` HTTP header:
     /// e.g. "upload=1000; download=2000; total=10000000; expire=1700000000"
     pub fn parse(header_value: &str) -> Option<Self> {

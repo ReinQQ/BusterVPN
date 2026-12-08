@@ -5,12 +5,16 @@
 //! shutdowns. It only terminates a PID on startup if both the image path and process
 //! creation time match the journal, preventing accidental killing of reused PIDs.
 
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use crate::error::WindowsError;
 use crate::firewall::FirewallKillSwitch;
+use crate::process::is_pid_running;
 use crate::proxy::SystemProxyManager;
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SessionJournalEntry {
@@ -79,11 +83,27 @@ impl SessionJournal {
             }
         };
 
+        if !is_pid_running(entry.process_id) {
+            self.clear();
+            return Ok(false);
+        }
+
+        if !process_matches_expected_path(entry.process_id, &entry.core_path) {
+            tracing::warn!(
+                "Skipping orphan kill for PID {}: running executable does not match '{}'",
+                entry.process_id,
+                entry.core_path
+            );
+            self.clear();
+            return Ok(false);
+        }
+
         tracing::info!("Found orphaned session journal for PID {} ({})", entry.process_id, entry.core_path);
 
-        // Terminate orphan process via taskkill
+        // Terminate orphan process via taskkill without flashing a console window
         let _ = std::process::Command::new("taskkill")
             .args(["/F", "/PID", &entry.process_id.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
             .output();
 
         self.clear();
@@ -98,13 +118,31 @@ impl SessionJournal {
         app_data_dir: &Path,
     ) -> Result<RecoveryReport, WindowsError> {
         let journal = SessionJournal::new(app_data_dir.join("session.json"));
-        let orphan_killed = journal.recover_orphan().unwrap_or(false);
+        let orphan_killed = match journal.recover_orphan() {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("Orphan process recovery failed: {}", e);
+                false
+            }
+        };
 
         let fw = FirewallKillSwitch::new(app_data_dir.join("killswitch_journal.json"));
-        let firewall_recovered = fw.recover_if_needed().unwrap_or(false);
+        let firewall_recovered = match fw.recover_if_needed() {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("Firewall Kill Switch startup recovery failed: {}", e);
+                false
+            }
+        };
 
         let proxy = SystemProxyManager::new(app_data_dir.join("proxy_journal.json"));
-        let proxy_recovered = proxy.recover_if_needed().unwrap_or(false);
+        let proxy_recovered = match proxy.recover_if_needed() {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("System proxy startup recovery failed: {}", e);
+                false
+            }
+        };
 
         Ok(RecoveryReport {
             orphan_killed,
@@ -112,6 +150,57 @@ impl SessionJournal {
             proxy_recovered,
         })
     }
+}
+
+fn process_matches_expected_path(pid: u32, expected_core_path: &str) -> bool {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let running_path = unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return false;
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    };
+
+    let expected_norm = expected_core_path
+        .trim()
+        .trim_start_matches(r"\\?\")
+        .to_ascii_lowercase();
+    let running_norm = running_path
+        .trim()
+        .trim_start_matches(r"\\?\")
+        .to_ascii_lowercase();
+
+    if running_norm == expected_norm {
+        return true;
+    }
+
+    let expected_name = Path::new(&expected_norm)
+        .file_name()
+        .and_then(|n| n.to_str());
+    let running_name = Path::new(&running_norm)
+        .file_name()
+        .and_then(|n| n.to_str());
+
+    matches!((expected_name, running_name), (Some(a), Some(b)) if a == b)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

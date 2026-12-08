@@ -9,6 +9,7 @@
 //! - Real-time stdout/stderr log capturing
 //! - Crash journal recording & startup recovery
 
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -33,6 +34,8 @@ use buster_windows::{
     ipc::{BusterServiceClient, ConnectTunnelParams},
 };
 
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
 pub struct CoordinatorState {
     pub status: ConnectionStatus,
     pub active_profile: Option<ServerProfile>,
@@ -40,6 +43,7 @@ pub struct CoordinatorState {
     pub active_core: Option<CoreProcessManager>,
     pub sidecar_core: Option<CoreProcessManager>,
     pub active_bypass_route: Option<TunBypassRoute>,
+    pub active_http_port: Option<u16>,
     pub recent_logs: Vec<LogLine>,
     pub using_service: bool,
 }
@@ -72,6 +76,7 @@ impl SessionCoordinator {
             active_core: None,
             sidecar_core: None,
             active_bypass_route: None,
+            active_http_port: None,
             recent_logs: Vec::with_capacity(400),
             using_service: false,
         }));
@@ -155,7 +160,9 @@ impl SessionCoordinator {
             return Ok(());
         }
 
-        let scm_status = WindowsServiceManager::query_status();
+        let scm_status = tokio::task::spawn_blocking(WindowsServiceManager::query_status)
+            .await
+            .unwrap_or(WindowsServiceState::NotInstalled);
         match scm_status {
             WindowsServiceState::Running => {
                 for _ in 0..15 {
@@ -170,11 +177,15 @@ impl SessionCoordinator {
             | WindowsServiceState::StopPending
             | WindowsServiceState::Other(_) => {
                 tracing::info!("BusterVPNService is stopped in SCM. Attempting to start...");
-                if WindowsServiceManager::start_service().is_err() {
-                    let _ = std::process::Command::new("sc.exe")
-                        .args(["start", "BusterVPNService"])
-                        .output();
-                }
+                let _ = tokio::task::spawn_blocking(|| {
+                    if WindowsServiceManager::start_service().is_err() {
+                        let _ = std::process::Command::new("sc.exe")
+                            .args(["start", "BusterVPNService"])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output();
+                    }
+                })
+                .await;
                 for _ in 0..15 {
                     tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
                     if BusterServiceClient::is_service_available().await {
@@ -202,41 +213,35 @@ impl SessionCoordinator {
                 ];
                 let ctl_exe = ctl_candidates.into_iter().find(|p| p.is_file());
 
-                if let Some(ref svc) = service_exe {
-                    if WindowsServiceManager::install_service(svc).is_ok() {
-                        let _ = WindowsServiceManager::start_service();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let run_elevated_ctl = |ctl: &Path, sub_cmd: &str| {
+                        let _ = std::process::Command::new("powershell.exe")
+                            .args([
+                                "-NoProfile",
+                                "-Command",
+                                &format!(
+                                    "Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait",
+                                    ctl.display(),
+                                    sub_cmd
+                                ),
+                            ])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output();
+                    };
+
+                    if let Some(ref svc) = service_exe {
+                        if WindowsServiceManager::install_service(svc).is_ok() {
+                            let _ = WindowsServiceManager::start_service();
+                        } else if let Some(ref ctl) = ctl_exe {
+                            run_elevated_ctl(ctl, "service install");
+                            run_elevated_ctl(ctl, "service start");
+                        }
                     } else if let Some(ref ctl) = ctl_exe {
-                        let _ = std::process::Command::new("powershell.exe")
-                            .args([
-                                "-NoProfile",
-                                "-Command",
-                                &format!("Start-Process -FilePath '{}' -ArgumentList 'service install' -Verb RunAs -Wait", ctl.display())
-                            ])
-                            .output();
-                        let _ = std::process::Command::new("powershell.exe")
-                            .args([
-                                "-NoProfile",
-                                "-Command",
-                                &format!("Start-Process -FilePath '{}' -ArgumentList 'service start' -Verb RunAs -Wait", ctl.display())
-                            ])
-                            .output();
+                        run_elevated_ctl(ctl, "service install");
+                        run_elevated_ctl(ctl, "service start");
                     }
-                } else if let Some(ref ctl) = ctl_exe {
-                    let _ = std::process::Command::new("powershell.exe")
-                        .args([
-                            "-NoProfile",
-                            "-Command",
-                            &format!("Start-Process -FilePath '{}' -ArgumentList 'service install' -Verb RunAs -Wait", ctl.display())
-                        ])
-                        .output();
-                    let _ = std::process::Command::new("powershell.exe")
-                        .args([
-                            "-NoProfile",
-                            "-Command",
-                            &format!("Start-Process -FilePath '{}' -ArgumentList 'service start' -Verb RunAs -Wait", ctl.display())
-                        ])
-                        .output();
-                }
+                })
+                .await;
 
                 for _ in 0..15 {
                     tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
@@ -258,14 +263,36 @@ impl SessionCoordinator {
 
     /// Gets the current connection status.
     pub async fn get_status(&self) -> ConnectionStatus {
-        if self.state.lock().await.using_service {
+        let (using_service, local_status) = {
+            let st = self.state.lock().await;
+            (st.using_service, st.status)
+        };
+
+        if using_service {
             if let Ok(rep) = BusterServiceClient::get_status().await {
                 let mut st = self.state.lock().await;
                 st.status = rep.status;
                 return rep.status;
             }
+        } else if local_status == ConnectionStatus::Disconnected
+            && BusterServiceClient::is_service_available().await
+        {
+            if let Ok(rep) = BusterServiceClient::get_status().await {
+                if rep.status != ConnectionStatus::Disconnected {
+                    let mut st = self.state.lock().await;
+                    st.using_service = true;
+                    st.status = rep.status;
+                    return rep.status;
+                }
+            }
         }
-        self.state.lock().await.status
+
+        local_status
+    }
+
+    /// Gets the active local HTTP proxy port if a session is active.
+    pub async fn get_active_http_port(&self) -> Option<u16> {
+        self.state.lock().await.active_http_port
     }
 
     /// Gets the active profile name, if connected.
@@ -314,12 +341,17 @@ impl SessionCoordinator {
         };
 
         if let Err(err) = res {
-            tracing::error!("Connection attempt failed: {}", err);
+            tracing::error!("Connection attempt failed: {:#}", err);
+            let using_service = self.state.lock().await.using_service;
+            if using_service {
+                let _ = BusterServiceClient::disconnect_tunnel().await;
+            }
             self.do_disconnect().await;
             let mut st = self.state.lock().await;
             st.status = ConnectionStatus::Disconnected;
             st.active_profile = None;
             st.connected_at = None;
+            st.active_http_port = None;
             st.using_service = false;
             return Err(err);
         }
@@ -356,7 +388,8 @@ impl SessionCoordinator {
             .or(parsed_server.host.as_deref())
             .unwrap_or("127.0.0.1");
 
-        let server_ips = resolve_server_ipv4(server_host).unwrap_or_default();
+        let server_ips = resolve_server_ipv4(server_host)
+            .with_context(|| format!("Failed to resolve server hostname '{}'", server_host))?;
 
         let runtime_dir = self.app_data_dir.join("runtime");
         self.prepare_runtime_assets(cores_dir, &runtime_dir).await?;
@@ -376,7 +409,7 @@ impl SessionCoordinator {
         params.bypass_local_networks = settings.bypass_local_networks;
         params.block_quic = true;
         params.routing_rules = &settings.routing_rules;
-        params.working_dir = Some(cores_dir);
+        params.working_dir = Some(&runtime_dir);
         params.split_tunneling = Some(settings.split_tunneling.clone());
         params.dns_servers = Some(settings.dns_profile.dns_servers());
         params.resolved_server_ips = Some(server_ips.clone());
@@ -441,17 +474,19 @@ impl SessionCoordinator {
             .context("Failed to connect tunnel via BusterVPNService")?;
 
         if routing_mode.has_system_proxy() {
-            self.proxy_manager
-                .enable(&SystemProxySettings {
-                    socks_port: Some(ports.socks_port),
-                    http_port: Some(ports.http_port),
-                    bypass_entries: vec![],
-                })
-                .context("Failed to configure Windows System Proxy in user session")?;
+            if let Err(e) = self.proxy_manager.enable(&SystemProxySettings {
+                socks_port: Some(ports.socks_port),
+                http_port: Some(ports.http_port),
+                bypass_entries: vec![],
+            }) {
+                let _ = BusterServiceClient::disconnect_tunnel().await;
+                return Err(e).context("Failed to configure Windows System Proxy in user session");
+            }
         }
 
         let mut st = self.state.lock().await;
         st.using_service = true;
+        st.active_http_port = Some(ports.http_port);
         st.status = ConnectionStatus::Connected;
         st.connected_at = Some(Utc::now());
         drop(st);
@@ -496,7 +531,6 @@ impl SessionCoordinator {
             .with_context(|| format!("Failed to resolve server hostname '{}'", server_host))?;
 
         // 5. Install TUN server bypass route if TUN is enabled
-        let mut bypass_route = None;
         if routing_mode.has_tun() {
             let gateway = find_physical_gateway()
                 .context("Failed to discover physical default gateway for TUN bypass route")?;
@@ -504,7 +538,7 @@ impl SessionCoordinator {
             let route = add_server_bypass_route(server_host, Some(&gateway))
                 .context("Failed to install server bypass route")?;
 
-            bypass_route = Some(route);
+            self.state.lock().await.active_bypass_route = Some(route);
         }
 
         // 6. Prepare runtime directory and synchronize engine assets
@@ -524,7 +558,6 @@ impl SessionCoordinator {
 
         let xray_exe = runtime_dir.join("xray.exe");
 
-        let mut sidecar_opt: Option<CoreProcessManager> = None;
         let job = Arc::new(SafeJobObject::new().context("Failed to create SafeJobObject")?);
 
         let mut params = SingboxBuildParams::new(&parsed_server, routing_mode);
@@ -533,7 +566,7 @@ impl SessionCoordinator {
         params.bypass_local_networks = settings.bypass_local_networks;
         params.block_quic = true;
         params.routing_rules = &settings.routing_rules;
-        params.working_dir = Some(cores_dir);
+        params.working_dir = Some(&runtime_dir);
         params.split_tunneling = Some(settings.split_tunneling.clone());
         params.dns_servers = Some(settings.dns_profile.dns_servers());
         params.resolved_server_ips = Some(server_ips.clone());
@@ -593,7 +626,7 @@ impl SessionCoordinator {
                 sc_pid,
                 detour_port
             );
-            sidecar_opt = Some(sc);
+            self.state.lock().await.sidecar_core = Some(sc);
         }
 
         let config_json = build_singbox_config(&params)
@@ -621,17 +654,38 @@ impl SessionCoordinator {
         ];
 
         // 7. Spawn core process bound to Win32 Job Object
-        let mut core = CoreProcessManager::spawn_core_with_workdir(&core_exe, args, job, cores_dir)
+        let mut core = CoreProcessManager::spawn_core_with_workdir(&core_exe, args, job, &runtime_dir)
             .with_context(|| format!("Failed to spawn core process at {}", core_exe.display()))?;
 
-        // 8. Record active PID in crash journal
+        // 8. Record active PID in crash journal and attach log streaming before Kill Switch / Proxy setup
         let pid = core.pid();
         self.session_journal.record(pid, &core_exe)?;
 
-        // 9. If Kill Switch enabled, configure firewall rules
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<LogLine>(200);
+        core.start_log_streaming(tx);
+
+        let logs_state = self.state.clone();
+        tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                let mut st = logs_state.lock().await;
+                if st.recent_logs.len() >= 400 {
+                    st.recent_logs.remove(0);
+                }
+                st.recent_logs.push(line);
+            }
+        });
+
+        {
+            let mut st = self.state.lock().await;
+            st.active_core = Some(core);
+            st.active_http_port = Some(ports.http_port);
+        }
+
+        // 9. If Kill Switch enabled, configure firewall rules (allow core + sidecar + server IP + TUN)
         if settings.kill_switch {
+            let sidecar_exe = if is_vless { Some(xray_exe.as_path()) } else { None };
             self.kill_switch
-                .enable(Some(&core_exe), &server_ips)
+                .enable_with_sidecar(Some(&core_exe), sidecar_exe, &server_ips)
                 .context("Failed to activate Windows Firewall Kill Switch")?;
         }
 
@@ -667,21 +721,6 @@ impl SessionCoordinator {
                 }
             });
         }
-
-        // 12. Start log streaming in background
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<LogLine>(200);
-        core.start_log_streaming(tx);
-
-        let logs_state = self.state.clone();
-        tokio::spawn(async move {
-            while let Some(line) = rx.recv().await {
-                let mut st = logs_state.lock().await;
-                if st.recent_logs.len() >= 400 {
-                    st.recent_logs.remove(0);
-                }
-                st.recent_logs.push(line);
-            }
-        });
 
         // 13. Crash Watchdog: monitors both sing-box.exe and xray.exe to prevent unencrypted leaks under active Kill Switch
         {
@@ -775,6 +814,7 @@ impl SessionCoordinator {
                         st.status = ConnectionStatus::Error;
                         st.active_profile = None;
                         st.connected_at = None;
+                        st.active_http_port = None;
                         drop(st);
 
                         let proxy_journal = watchdog_app_data.join("proxy_journal.json");
@@ -805,40 +845,60 @@ impl SessionCoordinator {
             let monitor = NetworkMonitor::start(move || {
                 let c_state = coord_state.clone();
                 tokio::spawn(async move {
-                    let mut st = c_state.lock().await;
-                    if st.status != ConnectionStatus::Connected {
-                        return;
-                    }
+                    let (old_route, server_host) = {
+                        let st = c_state.lock().await;
+                        if st.status != ConnectionStatus::Connected {
+                            return;
+                        }
+                        let Some(old_route) = st.active_bypass_route.clone() else {
+                            return;
+                        };
+                        let server_host = st
+                            .active_profile
+                            .as_ref()
+                            .and_then(|p| p.host.clone())
+                            .unwrap_or_else(|| "127.0.0.1".to_string());
+                        (old_route, server_host)
+                    };
 
                     tracing::info!("Auto-reconnecting routes on physical network gateway switch...");
-                    if let Ok(new_gw) = find_physical_gateway() {
-                        if let Some(ref old_route) = st.active_bypass_route {
-                            remove_server_bypass_route(old_route);
-                        }
-
-                        if let Some(ref profile) = st.active_profile {
-                            let server_host = profile.host.as_deref().unwrap_or("127.0.0.1");
-                            if let Ok(new_route) = add_server_bypass_route(server_host, Some(&new_gw)) {
-                                tracing::info!(
-                                    "Applied updated server bypass route for {} via gateway {}",
-                                    server_host,
-                                    new_gw
-                                );
-                                st.active_bypass_route = Some(new_route);
+                    let updated_route = tokio::task::spawn_blocking(move || {
+                        let res = if let Ok(new_gw) = find_physical_gateway() {
+                            remove_server_bypass_route(&old_route);
+                            match add_server_bypass_route(&server_host, Some(&new_gw)) {
+                                Ok(new_route) => {
+                                    tracing::info!(
+                                        "Applied updated server bypass route for {} via gateway {}",
+                                        server_host,
+                                        new_gw
+                                    );
+                                    Some(new_route)
+                                }
+                                Err(e) => {
+                                    tracing::warn!("Failed to add updated server bypass route: {}", e);
+                                    None
+                                }
                             }
+                        } else {
+                            None
+                        };
+                        buster_windows::flush_dns_cache();
+                        res
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                    if let Some(new_route) = updated_route {
+                        let mut st = c_state.lock().await;
+                        if st.status == ConnectionStatus::Connected {
+                            st.active_bypass_route = Some(new_route);
                         }
                     }
-                    buster_windows::flush_dns_cache();
                 });
             });
             *self.network_monitor.lock().await = Some(monitor);
         }
-
-        // Store active core and bypass route in state
-        let mut st = self.state.lock().await;
-        st.active_core = Some(core);
-        st.sidecar_core = sidecar_opt;
-        st.active_bypass_route = bypass_route;
 
         Ok(())
     }
@@ -863,6 +923,7 @@ impl SessionCoordinator {
             st.status = ConnectionStatus::Disconnected;
             st.active_profile = None;
             st.connected_at = None;
+            st.active_http_port = None;
             st.using_service = false;
             tracing::info!("VPN session disconnected via BusterVPNService");
             return Ok(());
@@ -874,6 +935,7 @@ impl SessionCoordinator {
         st.status = ConnectionStatus::Disconnected;
         st.active_profile = None;
         st.connected_at = None;
+        st.active_http_port = None;
         st.using_service = false;
         tracing::info!("VPN session disconnected and system settings restored");
 
@@ -902,6 +964,7 @@ impl SessionCoordinator {
             remove_server_bypass_route(route);
         }
         st.active_bypass_route = None;
+        st.active_http_port = None;
 
         // 3. Core process termination (sing-box.exe / xray.exe bound to SafeJobObject)
         if let Some(mut sidecar) = st.sidecar_core.take() {

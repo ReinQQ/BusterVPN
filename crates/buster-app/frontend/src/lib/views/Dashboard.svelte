@@ -134,16 +134,28 @@
 
   async function handleToggleTun(enabled) {
     if (!vpnStore.settings) return;
+    const prev = vpnStore.settings.is_tun_enabled;
     vpnStore.settings.is_tun_enabled = enabled;
-    await api.saveSettings(vpnStore.settings);
-    toast.info(enabled ? t('toast.tun_on') : t('toast.tun_off'), 'Network');
+    try {
+      await api.saveSettings(vpnStore.settings);
+      toast.info(enabled ? t('toast.tun_on') : t('toast.tun_off'), 'Network');
+    } catch (e) {
+      vpnStore.settings.is_tun_enabled = prev;
+      toast.error(e?.message || String(e || ''), 'Network');
+    }
   }
 
   async function handleToggleProxy(enabled) {
     if (!vpnStore.settings) return;
+    const prev = vpnStore.settings.is_system_proxy_enabled;
     vpnStore.settings.is_system_proxy_enabled = enabled;
-    await api.saveSettings(vpnStore.settings);
-    toast.info(enabled ? t('toast.proxy_on') : t('toast.proxy_off'), 'Network');
+    try {
+      await api.saveSettings(vpnStore.settings);
+      toast.info(enabled ? t('toast.proxy_on') : t('toast.proxy_off'), 'Network');
+    } catch (e) {
+      vpnStore.settings.is_system_proxy_enabled = prev;
+      toast.error(e?.message || String(e || ''), 'Network');
+    }
   }
 
 </script>
@@ -372,7 +384,7 @@
 
     <button
       onclick={handleToggleConnect}
-      disabled={vpnStore.isConnecting}
+      disabled={vpnStore.isConnecting || vpnStore.status === 'disconnecting'}
       class="power-toggle-btn {vpnStore.isConnected ? 'is-connected' : vpnStore.isConnecting ? 'is-connecting' : 'is-disconnected'} group relative w-38 h-38 min-w-[152px] min-h-[152px] rounded-full flex flex-col items-center justify-center transition-all duration-300 cursor-pointer shadow-2xl z-10 border transform-gpu {vpnStore.isConnected
         ? 'bg-gradient-to-br from-[#059669] via-[#10B981] to-[#06B6D4] border-emerald-300 shadow-[0_0_60px_rgba(16,185,129,0.5),0_0_25px_rgba(6,182,212,0.4)] hover:scale-105 active:scale-95 text-white'
         : vpnStore.isConnecting

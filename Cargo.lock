@@ -330,7 +330,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
 name = "buster-app"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -345,17 +345,15 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-deep-link",
  "tauri-plugin-single-instance",
- "thiserror 1.0.69",
  "tokio",
  "tracing",
- "tracing-appender",
  "tracing-subscriber",
  "uuid",
 ]
 
 [[package]]
 name = "buster-core"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -365,7 +363,6 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "thiserror 1.0.69",
- "tokio",
  "tracing",
  "url",
  "uuid",
@@ -373,30 +370,25 @@ dependencies = [
 
 [[package]]
 name = "buster-ctl"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "buster-core",
  "buster-windows",
- "chrono",
- "serde",
  "serde_json",
- "thiserror 1.0.69",
  "tokio",
  "uuid",
 ]
 
 [[package]]
 name = "buster-service"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "buster-core",
  "buster-windows",
  "chrono",
- "serde",
  "serde_json",
- "thiserror 1.0.69",
  "tokio",
  "tracing",
  "tracing-appender",
@@ -407,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "buster-windows"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "buster-core",

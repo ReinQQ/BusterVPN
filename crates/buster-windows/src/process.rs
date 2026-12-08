@@ -268,14 +268,6 @@ impl CoreProcessManager {
             .unwrap_or_default()
     }
 
-    /// Forcibly terminates the core process tree.
-    pub async fn kill(&mut self) -> Result<(), WindowsError> {
-        let _ = self.child.kill().await;
-        let _ = self.job.terminate(1);
-        tracing::warn!("Forcibly terminated core process PID {}", self.pid);
-        Ok(())
-    }
-
     /// Synchronous kill wrapper for cleanup during Drop/disconnect.
     pub fn terminate(&mut self) -> Result<(), WindowsError> {
         let _ = self.child.start_kill();

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -30,12 +31,19 @@ pub struct AppState {
     pub updater_service: Arc<UpdaterService>,
     pub cores_dir: PathBuf,
     pub app_data_dir: PathBuf,
+    pub minimize_to_tray: Arc<AtomicBool>,
 }
 
 impl AppState {
     pub fn new(app_data_dir: PathBuf, cores_dir: PathBuf) -> Self {
         let coordinator = Arc::new(SessionCoordinator::new(app_data_dir.clone()));
         coordinator.startup_recovery();
+
+        let initial_minimize = std::fs::read_to_string(app_data_dir.join("settings.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
+            .map(|s| s.minimize_to_tray)
+            .unwrap_or(true);
 
         Self {
             coordinator,
@@ -48,6 +56,7 @@ impl AppState {
             updater_service: Arc::new(UpdaterService::new()),
             cores_dir,
             app_data_dir,
+            minimize_to_tray: Arc::new(AtomicBool::new(initial_minimize)),
         }
     }
 }
@@ -120,7 +129,7 @@ pub async fn connect_tunnel_core(
         .coordinator
         .connect(&profile, &settings, &state.cores_dir)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("{:#}", e))?;
 
     // Remember last used profile
     let mut updated_settings = settings;
@@ -138,7 +147,11 @@ pub async fn disconnect_tunnel_core(
     app: &tauri::AppHandle,
     state: &AppState,
 ) -> Result<(), String> {
-    state.coordinator.disconnect().await.map_err(|e| e.to_string())?;
+    state
+        .coordinator
+        .disconnect()
+        .await
+        .map_err(|e| format!("{:#}", e))?;
     sync_tray_state(app, state).await;
     use tauri::Emitter;
     let _ = app.emit("vpn-status-changed", ());
@@ -223,6 +236,7 @@ pub async fn get_subscriptions(state: tauri::State<'_, AppState>) -> Result<Vec<
 
 #[tauri::command]
 pub async fn add_subscription(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     url: String,
     title: String,
@@ -245,12 +259,14 @@ pub async fn add_subscription(
         profiles.push(profile);
     }
     state.profile_store.save(&profiles).await.map_err(|e| e.to_string())?;
+    sync_tray_state(&app, &state).await;
 
     Ok(record)
 }
 
 #[tauri::command]
 pub async fn update_subscription(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     sub_id: Option<String>,
     url: Option<String>,
@@ -310,12 +326,14 @@ pub async fn update_subscription(
         profiles.push(p);
     }
     state.profile_store.save(&profiles).await.map_err(|e| e.to_string())?;
+    sync_tray_state(&app, &state).await;
 
     Ok(updated_record)
 }
 
 #[tauri::command]
 pub async fn delete_subscription(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     sub_id: Option<String>,
     #[allow(non_snake_case)]
@@ -341,6 +359,7 @@ pub async fn delete_subscription(
         profiles.retain(|p| p.subscription_id != Some(id));
         state.profile_store.save(&profiles).await.map_err(|e| e.to_string())?;
     }
+    sync_tray_state(&app, &state).await;
 
     Ok(())
 }
@@ -356,6 +375,7 @@ pub async fn get_settings(state: tauri::State<'_, AppState>) -> Result<AppSettin
 
 #[tauri::command]
 pub async fn save_settings(state: tauri::State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+    state.minimize_to_tray.store(settings.minimize_to_tray, Ordering::Relaxed);
     if let Err(e) = buster_windows::autostart::configure_autostart(settings.start_with_windows) {
         tracing::warn!("Failed to configure autostart: {}", e);
     }
@@ -432,7 +452,12 @@ pub async fn apply_update(state: tauri::State<'_, AppState>) -> Result<(), Strin
 #[tauri::command]
 pub async fn fetch_ip_info(state: tauri::State<'_, AppState>) -> Result<IpInfo, String> {
     let is_connected = state.coordinator.get_status().await == ConnectionStatus::Connected;
-    state.ip_info_service.fetch_ip_info(is_connected).await.map_err(|e| e.to_string())
+    let http_port = state.coordinator.get_active_http_port().await;
+    state
+        .ip_info_service
+        .fetch_ip_info_on_port(is_connected, http_port)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -494,7 +519,7 @@ pub async fn import_content(
     }
 
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let _ = add_subscription(state, trimmed.to_string(), "Subscription".to_string()).await?;
+        let _ = add_subscription(app, state, trimmed.to_string(), "Subscription".to_string()).await?;
         return Ok(1);
     }
 
@@ -581,7 +606,8 @@ pub async fn fetch_diagnostics(
     state: tauri::State<'_, AppState>,
 ) -> Result<DiagnosticReport, String> {
     let is_connected = state.coordinator.get_status().await == ConnectionStatus::Connected;
-    Ok(state.ip_info_service.fetch_diagnostics(is_connected).await)
+    let http_port = state.coordinator.get_active_http_port().await;
+    Ok(state.ip_info_service.fetch_diagnostics(is_connected, http_port).await)
 }
 
 #[tauri::command]

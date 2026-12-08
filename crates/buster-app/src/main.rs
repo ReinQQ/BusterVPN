@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Manager,
@@ -119,12 +120,17 @@ fn main() {
             });
 
             let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.ico"))
-                .unwrap_or_else(|_| app.default_window_icon().unwrap().clone());
+                .ok()
+                .or_else(|| app.default_window_icon().cloned());
 
-            let _tray = TrayIconBuilder::with_id(buster_app::tray::TRAY_ID)
-                .icon(tray_icon)
+            let mut tray_builder = TrayIconBuilder::with_id(buster_app::tray::TRAY_ID)
                 .tooltip("BusterVPN Client")
-                .menu(&menu)
+                .menu(&menu);
+            if let Some(icon) = tray_icon {
+                tray_builder = tray_builder.icon(icon);
+            }
+
+            let _tray = tray_builder
                 .on_menu_event(|app, event| {
                     let event_id = event.id.as_ref().to_string();
                     match event_id.as_str() {
@@ -135,7 +141,16 @@ fn main() {
                             }
                         }
                         "quit" => {
-                            app.exit(0);
+                            let app_handle = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let state = app_handle.state::<AppState>();
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(3),
+                                    state.coordinator.disconnect(),
+                                )
+                                .await;
+                                app_handle.exit(0);
+                            });
                         }
                         "toggle_connect" => {
                             let app_handle = app.clone();
@@ -180,9 +195,11 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                // Minimize to tray instead of closing
-                let _ = window.hide();
-                api.prevent_close();
+                let state = window.state::<AppState>();
+                if state.minimize_to_tray.load(Ordering::Relaxed) {
+                    let _ = window.hide();
+                    api.prevent_close();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -219,8 +236,20 @@ fn main() {
             manage_service,
             set_service_auto_connect,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running BusterVPN application");
+        .build(tauri::generate_context!())
+        .expect("error while building BusterVPN application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<AppState>();
+                tauri::async_runtime::block_on(async {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        state.coordinator.disconnect(),
+                    )
+                    .await;
+                });
+            }
+        });
 }
 
 fn dirs_app_data_path() -> PathBuf {

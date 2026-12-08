@@ -1,8 +1,10 @@
+use std::collections::HashSet;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use windows::core::{BSTR, HRESULT};
-use windows::Win32::Foundation::VARIANT_TRUE;
+use windows::core::{BSTR, PCWSTR};
+use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK, VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::NetworkManagement::WindowsFirewall::{
     INetFwPolicy2, INetFwRule, INetFwRules, NetFwPolicy2, NetFwRule,
     NET_FW_ACTION, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK,
@@ -14,12 +16,14 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use crate::error::WindowsError;
+use crate::routes::is_elevated;
 
 pub const KS_RULE_ALLOW_LOOPBACK: &str = "BusterVPN_KS_AllowLoopback";
 pub const KS_RULE_ALLOW_SERVER: &str = "BusterVPN_KS_AllowServer";
 pub const KS_RULE_ALLOW_TUN: &str = "BusterVPN_KS_AllowTun";
 pub const KS_RULE_BLOCK_ALL: &str = "BusterVPN_KS_BlockAll";
 pub const KS_RULE_CORE: &str = "BusterVPN_KS_Core";
+pub const KS_RULE_SIDECAR: &str = "BusterVPN_KS_Sidecar";
 pub const KS_RULE_LOOPBACK: &str = "BusterVPN_KS_Loopback";
 pub const KS_RULE_SERVER: &str = "BusterVPN_KS_Server";
 pub const KS_RULE_DNS_UDP: &str = "BusterVPN_KS_DNS_UDP";
@@ -32,6 +36,7 @@ pub const KS_ALL_RULE_NAMES: &[&str] = &[
     KS_RULE_ALLOW_TUN,
     KS_RULE_BLOCK_ALL,
     KS_RULE_CORE,
+    KS_RULE_SIDECAR,
     KS_RULE_LOOPBACK,
     KS_RULE_SERVER,
     KS_RULE_DNS_UDP,
@@ -44,6 +49,8 @@ const PROFILES: &[NET_FW_PROFILE_TYPE2] = &[
     NET_FW_PROFILE2_PRIVATE,
     NET_FW_PROFILE2_PUBLIC,
 ];
+
+const MAX_DUPLICATE_RULE_REMOVALS: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KillSwitchJournal {
@@ -64,223 +71,409 @@ impl FirewallKillSwitch {
         }
     }
 
-    /// Enables the fail-closed Kill Switch:
-    /// 1. Snapshots current profile default outbound actions to an atomic journal.
-    /// 2. Cleans up any existing BusterVPN_KS_ rules.
-    /// 3. Adds narrowly-scoped allow rules (Loopback, VPN Server IP, Core Executable, DNS/DHCP).
-    /// 4. Sets default outbound action for all profiles to `NET_FW_ACTION_BLOCK`.
+    /// Enables the fail-closed Kill Switch using only `core_executable`.
     pub fn enable(
         &self,
         core_executable: Option<&Path>,
         server_ips: &[String],
     ) -> Result<(), WindowsError> {
+        self.enable_with_sidecar(core_executable, None, server_ips)
+    }
+
+    /// Enables the fail-closed Kill Switch with optional sidecar core (`xray.exe`):
+    /// 1. Cleans up any existing `BusterVPN_KS_*` rules first.
+    /// 2. Snapshots pre-existing profile default outbound actions atomically.
+    /// 3. Adds narrowly-scoped allow rules (Loopback, DHCP, VPN Server IP(s), TUN subnet,
+    ///    core & sidecar executables, and svchost DNS).
+    /// 4. Sets default outbound action for Domain/Private/Public profiles to `NET_FW_ACTION_BLOCK`.
+    /// 5. Performs atomic rollback on any partial failure so no broken rules remain active.
+    pub fn enable_with_sidecar(
+        &self,
+        core_executable: Option<&Path>,
+        sidecar_executable: Option<&Path>,
+        server_ips: &[String],
+    ) -> Result<(), WindowsError> {
         let _com = ComGuard::new()?;
 
-        unsafe {
-            let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)?;
-            let rules: INetFwRules = policy.Rules()?;
+        // Keep all COM interface lifetimes inside an inner block so they are released
+        // strictly before `_com` calls `CoUninitialize()`.
+        (|| -> Result<(), WindowsError> {
+            unsafe {
+                let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| diagnose_firewall_error("CoCreateInstance(NetFwPolicy2)", &e))?;
+                let rules: INetFwRules = policy
+                    .Rules()
+                    .map_err(|e| diagnose_firewall_error("INetFwPolicy2::Rules", &e))?;
 
-            // 1. Snapshot previous firewall outbound actions
-            let journal = KillSwitchJournal {
-                domain_action: policy.get_DefaultOutboundAction(NET_FW_PROFILE2_DOMAIN)?.0,
-                private_action: policy.get_DefaultOutboundAction(NET_FW_PROFILE2_PRIVATE)?.0,
-                public_action: policy.get_DefaultOutboundAction(NET_FW_PROFILE2_PUBLIC)?.0,
-                enabled_at_utc: Utc::now(),
-            };
-            self.write_journal(&journal)?;
+                let mut any_profile_enabled = false;
+                for profile in PROFILES {
+                    if let Ok(enabled) = policy.get_FirewallEnabled(*profile) {
+                        if enabled != VARIANT_FALSE {
+                            any_profile_enabled = true;
+                        }
+                    }
+                }
+                if !any_profile_enabled {
+                    tracing::warn!(
+                        "Windows Defender Firewall appears disabled across Domain/Private/Public profiles \
+                         (may be overridden by third-party security software); Kill Switch rules may not enforce traffic blocking"
+                    );
+                }
 
-            // 2. Remove stale rules first
-            self.cleanup_rules_internal(&rules);
+                // Snapshot pre-existing defaults, preserving any prior valid journal so a retry
+                // after an interrupted session never locks in NET_FW_ACTION_BLOCK as the baseline.
+                let journal_existed = self.journal_path.exists();
+                let journal = self.snapshot_or_reuse_journal(&policy)?;
+                if !journal_existed {
+                    self.write_journal(&journal)?;
+                }
 
-            // 3. Add allow rules
-            // Rule 1: Loopback allow (essential for 127.0.0.1:10808 / 10809 proxy listeners and localhost)
-            self.add_rule(
-                &rules,
-                KS_RULE_ALLOW_LOOPBACK,
-                NET_FW_ACTION_ALLOW,
-                NET_FW_IP_PROTOCOL_ANY.0,
-                None,
-                None,
-                None,
-                Some("127.0.0.1/255.0.0.0,::1"),
-            )?;
+                // Always remove stale or duplicate BusterVPN_KS_* rules before creating new ones.
+                self.cleanup_rules_internal(&rules);
 
-            // Rule 2: Target VPN Server IPs allow
-            let valid_ips: Vec<&str> = server_ips
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !valid_ips.is_empty() {
-                let ips_joined = valid_ips.join(",");
-                self.add_rule(
+                let apply_res = self.apply_rules_and_block(
+                    &policy,
                     &rules,
-                    KS_RULE_ALLOW_SERVER,
-                    NET_FW_ACTION_ALLOW,
-                    NET_FW_IP_PROTOCOL_ANY.0,
-                    None,
-                    None,
-                    None,
-                    Some(&ips_joined),
-                )?;
-            }
+                    core_executable,
+                    sidecar_executable,
+                    server_ips,
+                );
 
-            // Rule 3: Allow Outbound on interface BusterVPN_TUN (172.19.0.0/30)
+                if let Err(err) = apply_res {
+                    tracing::error!(
+                        "Kill Switch activation failed; rolling back rules and firewall defaults: {}",
+                        err
+                    );
+                    self.cleanup_rules_internal(&rules);
+                    self.restore_default_actions(&policy, &journal);
+                    if !journal_existed {
+                        let _ = std::fs::remove_file(&self.journal_path);
+                    }
+                    return Err(err);
+                }
+
+                tracing::warn!(
+                    "Kill Switch enabled: all non-VPN outbound traffic is blocked by Windows Firewall"
+                );
+                Ok(())
+            }
+        })()
+    }
+
+    unsafe fn apply_rules_and_block(
+        &self,
+        policy: &INetFwPolicy2,
+        rules: &INetFwRules,
+        core_executable: Option<&Path>,
+        sidecar_executable: Option<&Path>,
+        server_ips: &[String],
+    ) -> Result<(), WindowsError> {
+        // 1. IPv4 Loopback allow (WFP inherently permits ::1 and NetFwRule rejects "::1" with 0x80070057)
+        self.add_rule(
+            rules,
+            KS_RULE_ALLOW_LOOPBACK,
+            NET_FW_ACTION_ALLOW,
+            NET_FW_IP_PROTOCOL_ANY.0,
+            None,
+            None,
+            None,
+            None,
+            Some("127.0.0.0/255.0.0.0"),
+        )?;
+
+        // 2. DHCP allow (UDP 67-68) so physical interface lease renewal works before/during connect
+        self.add_rule(
+            rules,
+            KS_RULE_DHCP,
+            NET_FW_ACTION_ALLOW,
+            NET_FW_IP_PROTOCOL_UDP.0,
+            None,
+            Some("67-68"),
+            Some("67-68"),
+            None,
+            None,
+        )?;
+
+        // 3. Target VPN Server IP(s) allow
+        let valid_ips = sanitize_server_ips(server_ips);
+        if !valid_ips.is_empty() {
+            let ips_joined = valid_ips.join(",");
             self.add_rule(
-                &rules,
-                KS_RULE_ALLOW_TUN,
+                rules,
+                KS_RULE_ALLOW_SERVER,
                 NET_FW_ACTION_ALLOW,
                 NET_FW_IP_PROTOCOL_ANY.0,
                 None,
                 None,
                 None,
-                Some("172.19.0.0/255.255.255.252"),
+                None,
+                Some(&ips_joined),
             )?;
-
-            // Core Executable allow
-            if let Some(exe) = core_executable {
-                let exe_str = exe.to_string_lossy();
-                self.add_rule(
-                    &rules,
-                    KS_RULE_CORE,
-                    NET_FW_ACTION_ALLOW,
-                    NET_FW_IP_PROTOCOL_ANY.0,
-                    Some(&exe_str),
-                    None,
-                    None,
-                    None,
-                )?;
-            }
-
-            // DNS & DHCP allows (via svchost)
-            let svchost = svchost_path();
-            let svchost_str = svchost.to_string_lossy();
-            self.add_rule(
-                &rules,
-                KS_RULE_DNS_UDP,
-                NET_FW_ACTION_ALLOW,
-                NET_FW_IP_PROTOCOL_UDP.0,
-                Some(&svchost_str),
-                None,
-                Some("53"),
-                None,
-            )?;
-            self.add_rule(
-                &rules,
-                KS_RULE_DNS_TCP,
-                NET_FW_ACTION_ALLOW,
-                NET_FW_IP_PROTOCOL_TCP.0,
-                Some(&svchost_str),
-                None,
-                Some("53"),
-                None,
-            )?;
-            self.add_rule(
-                &rules,
-                KS_RULE_DHCP,
-                NET_FW_ACTION_ALLOW,
-                NET_FW_IP_PROTOCOL_UDP.0,
-                Some(&svchost_str),
-                Some("68"),
-                Some("67"),
-                None,
-            )?;
-
-            // Rule 4: Outbound Action NET_FW_ACTION_BLOCK
-            self.add_rule(
-                &rules,
-                KS_RULE_BLOCK_ALL,
-                NET_FW_ACTION_BLOCK,
-                NET_FW_IP_PROTOCOL_ANY.0,
-                None,
-                None,
-                None,
-                None,
-            )?;
-
-            // 4. Block all other outbound traffic for Domain, Private, and Public profiles
-            for profile in PROFILES {
-                policy.put_DefaultOutboundAction(*profile, NET_FW_ACTION_BLOCK)?;
-            }
-
-            tracing::warn!("Kill Switch enabled: all non-VPN outbound traffic is blocked by Windows Firewall");
-            Ok(())
         }
+
+        // 4. Outbound traffic originating from BusterVPN_TUN local subnet (IPv4 + IPv6)
+        self.add_rule(
+            rules,
+            KS_RULE_ALLOW_TUN,
+            NET_FW_ACTION_ALLOW,
+            NET_FW_IP_PROTOCOL_ANY.0,
+            None,
+            None,
+            None,
+            Some("172.19.0.0/255.255.255.252,fdfe:dcba:9876::/126"),
+            None,
+        )?;
+
+        // 5. Core executable allow (sing-box.exe)
+        if let Some(exe) = core_executable {
+            let exe_str = exe.to_string_lossy();
+            self.add_rule(
+                rules,
+                KS_RULE_CORE,
+                NET_FW_ACTION_ALLOW,
+                NET_FW_IP_PROTOCOL_ANY.0,
+                Some(&exe_str),
+                None,
+                None,
+                None,
+                None,
+            )?;
+        }
+
+        // 6. Sidecar executable allow (xray.exe)
+        if let Some(sidecar) = sidecar_executable {
+            let sidecar_str = sidecar.to_string_lossy();
+            self.add_rule(
+                rules,
+                KS_RULE_SIDECAR,
+                NET_FW_ACTION_ALLOW,
+                NET_FW_IP_PROTOCOL_ANY.0,
+                Some(&sidecar_str),
+                None,
+                None,
+                None,
+                None,
+            )?;
+        }
+
+        // 7. System DNS client allow (via svchost.exe)
+        let svchost = svchost_path();
+        let svchost_str = svchost.to_string_lossy();
+        self.add_rule(
+            rules,
+            KS_RULE_DNS_UDP,
+            NET_FW_ACTION_ALLOW,
+            NET_FW_IP_PROTOCOL_UDP.0,
+            Some(&svchost_str),
+            None,
+            Some("53"),
+            None,
+            None,
+        )?;
+        self.add_rule(
+            rules,
+            KS_RULE_DNS_TCP,
+            NET_FW_ACTION_ALLOW,
+            NET_FW_IP_PROTOCOL_TCP.0,
+            Some(&svchost_str),
+            None,
+            Some("53"),
+            None,
+            None,
+        )?;
+
+        // 8. Fail-closed outbound block via profile DefaultOutboundAction (explicit Allow rules above take precedence;
+        //    never add an explicit BLOCK-all rule because explicit Block overrides explicit Allow in Windows Firewall).
+        for profile in PROFILES {
+            policy
+                .put_DefaultOutboundAction(*profile, NET_FW_ACTION_BLOCK)
+                .map_err(|e| {
+                    diagnose_firewall_error(
+                        &format!("put_DefaultOutboundAction({:?}, BLOCK)", profile.0),
+                        &e,
+                    )
+                })?;
+        }
+
+        Ok(())
+    }
+
+    unsafe fn snapshot_or_reuse_journal(
+        &self,
+        policy: &INetFwPolicy2,
+    ) -> Result<KillSwitchJournal, WindowsError> {
+        if self.journal_path.exists() {
+            if let Ok(content) = std::fs::read_to_string(&self.journal_path) {
+                if let Ok(existing) = serde_json::from_str::<KillSwitchJournal>(&content) {
+                    return Ok(existing);
+                }
+            }
+        }
+
+        let mut domain_action = policy
+            .get_DefaultOutboundAction(NET_FW_PROFILE2_DOMAIN)
+            .map_err(|e| diagnose_firewall_error("get_DefaultOutboundAction(DOMAIN)", &e))?
+            .0;
+        let mut private_action = policy
+            .get_DefaultOutboundAction(NET_FW_PROFILE2_PRIVATE)
+            .map_err(|e| diagnose_firewall_error("get_DefaultOutboundAction(PRIVATE)", &e))?
+            .0;
+        let mut public_action = policy
+            .get_DefaultOutboundAction(NET_FW_PROFILE2_PUBLIC)
+            .map_err(|e| diagnose_firewall_error("get_DefaultOutboundAction(PUBLIC)", &e))?
+            .0;
+
+        // If all profiles were already left blocked (e.g., deleted journal after crash),
+        // record ALLOW so disable() restores connectivity rather than keeping traffic blocked.
+        if domain_action == NET_FW_ACTION_BLOCK.0
+            && private_action == NET_FW_ACTION_BLOCK.0
+            && public_action == NET_FW_ACTION_BLOCK.0
+        {
+            domain_action = NET_FW_ACTION_ALLOW.0;
+            private_action = NET_FW_ACTION_ALLOW.0;
+            public_action = NET_FW_ACTION_ALLOW.0;
+        }
+
+        Ok(KillSwitchJournal {
+            domain_action,
+            private_action,
+            public_action,
+            enabled_at_utc: Utc::now(),
+        })
+    }
+
+    unsafe fn restore_default_actions(&self, policy: &INetFwPolicy2, journal: &KillSwitchJournal) {
+        let _ = policy.put_DefaultOutboundAction(
+            NET_FW_PROFILE2_DOMAIN,
+            NET_FW_ACTION(journal.domain_action),
+        );
+        let _ = policy.put_DefaultOutboundAction(
+            NET_FW_PROFILE2_PRIVATE,
+            NET_FW_ACTION(journal.private_action),
+        );
+        let _ = policy.put_DefaultOutboundAction(
+            NET_FW_PROFILE2_PUBLIC,
+            NET_FW_ACTION(journal.public_action),
+        );
     }
 
     /// Disables the Kill Switch and restores the previous default firewall outbound action.
     pub fn disable(&self) -> Result<(), WindowsError> {
         let _com = ComGuard::new()?;
 
-        unsafe {
-            let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)?;
-            let rules: INetFwRules = policy.Rules()?;
+        (|| -> Result<(), WindowsError> {
+            unsafe {
+                let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| diagnose_firewall_error("CoCreateInstance(NetFwPolicy2)", &e))?;
+                let rules: INetFwRules = policy
+                    .Rules()
+                    .map_err(|e| diagnose_firewall_error("INetFwPolicy2::Rules", &e))?;
 
-            // Remove all BusterVPN_KS_ rules
-            self.cleanup_rules_internal(&rules);
+                self.cleanup_rules_internal(&rules);
 
-            // Restore defaults from journal or fallback to Allow
-            let (domain_act, private_act, public_act) = if self.journal_path.exists() {
-                if let Ok(content) = std::fs::read_to_string(&self.journal_path) {
-                    if let Ok(journal) = serde_json::from_str::<KillSwitchJournal>(&content) {
-                        (
-                            NET_FW_ACTION(journal.domain_action),
-                            NET_FW_ACTION(journal.private_action),
-                            NET_FW_ACTION(journal.public_action),
-                        )
+                let (domain_act, private_act, public_act) = if self.journal_path.exists() {
+                    if let Ok(content) = std::fs::read_to_string(&self.journal_path) {
+                        if let Ok(journal) = serde_json::from_str::<KillSwitchJournal>(&content) {
+                            (
+                                NET_FW_ACTION(journal.domain_action),
+                                NET_FW_ACTION(journal.private_action),
+                                NET_FW_ACTION(journal.public_action),
+                            )
+                        } else {
+                            (NET_FW_ACTION_ALLOW, NET_FW_ACTION_ALLOW, NET_FW_ACTION_ALLOW)
+                        }
                     } else {
                         (NET_FW_ACTION_ALLOW, NET_FW_ACTION_ALLOW, NET_FW_ACTION_ALLOW)
                     }
                 } else {
                     (NET_FW_ACTION_ALLOW, NET_FW_ACTION_ALLOW, NET_FW_ACTION_ALLOW)
+                };
+
+                policy
+                    .put_DefaultOutboundAction(NET_FW_PROFILE2_DOMAIN, domain_act)
+                    .map_err(|e| diagnose_firewall_error("put_DefaultOutboundAction(DOMAIN)", &e))?;
+                policy
+                    .put_DefaultOutboundAction(NET_FW_PROFILE2_PRIVATE, private_act)
+                    .map_err(|e| diagnose_firewall_error("put_DefaultOutboundAction(PRIVATE)", &e))?;
+                policy
+                    .put_DefaultOutboundAction(NET_FW_PROFILE2_PUBLIC, public_act)
+                    .map_err(|e| diagnose_firewall_error("put_DefaultOutboundAction(PUBLIC)", &e))?;
+
+                if self.journal_path.exists() {
+                    let _ = std::fs::remove_file(&self.journal_path);
                 }
-            } else {
-                (NET_FW_ACTION_ALLOW, NET_FW_ACTION_ALLOW, NET_FW_ACTION_ALLOW)
-            };
 
-            policy.put_DefaultOutboundAction(NET_FW_PROFILE2_DOMAIN, domain_act)?;
-            policy.put_DefaultOutboundAction(NET_FW_PROFILE2_PRIVATE, private_act)?;
-            policy.put_DefaultOutboundAction(NET_FW_PROFILE2_PUBLIC, public_act)?;
-
-            if self.journal_path.exists() {
-                let _ = std::fs::remove_file(&self.journal_path);
+                tracing::info!("Kill Switch disabled and firewall defaults restored");
+                Ok(())
             }
-
-            tracing::info!("Kill Switch disabled and firewall defaults restored");
-            Ok(())
-        }
+        })()
     }
 
-    /// Removes all residual `BusterVPN_KS_` rules.
+    /// Removes all residual `BusterVPN_KS_*` rules.
     pub fn cleanup_all(&self) -> Result<(), WindowsError> {
         let _com = ComGuard::new()?;
-        unsafe {
-            let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)?;
-            let rules: INetFwRules = policy.Rules()?;
-            self.cleanup_rules_internal(&rules);
-        }
-        Ok(())
+        (|| -> Result<(), WindowsError> {
+            unsafe {
+                let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| diagnose_firewall_error("CoCreateInstance(NetFwPolicy2)", &e))?;
+                let rules: INetFwRules = policy
+                    .Rules()
+                    .map_err(|e| diagnose_firewall_error("INetFwPolicy2::Rules", &e))?;
+                self.cleanup_rules_internal(&rules);
+            }
+            Ok(())
+        })()
     }
 
-    /// Recovers firewall settings if an orphaned recovery journal was found on startup.
+    /// Recovers firewall settings if an orphaned recovery journal or leftover rules exist on startup.
     pub fn recover_if_needed(&self) -> Result<bool, WindowsError> {
-        if !self.journal_path.exists() {
-            return Ok(false);
+        if self.journal_path.exists() {
+            tracing::warn!(
+                "Found stale Kill Switch journal at '{}'. Restoring firewall defaults...",
+                self.journal_path.display()
+            );
+            self.disable()?;
+            return Ok(true);
         }
 
-        tracing::warn!(
-            "Found stale Kill Switch journal at '{}'. Restoring firewall defaults...",
-            self.journal_path.display()
-        );
+        if self.has_any_leftover_rules() {
+            tracing::warn!("Found leftover BusterVPN_KS_* firewall rules without journal; cleaning up...");
+            self.cleanup_all()?;
+            return Ok(true);
+        }
 
-        self.disable()?;
-        Ok(true)
+        Ok(false)
+    }
+
+    fn has_any_leftover_rules(&self) -> bool {
+        let Ok(_com) = ComGuard::new() else {
+            return false;
+        };
+        unsafe {
+            let Ok(policy) = CoCreateInstance::<_, INetFwPolicy2>(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) else {
+                return false;
+            };
+            let Ok(rules) = policy.Rules() else {
+                return false;
+            };
+            KS_ALL_RULE_NAMES
+                .iter()
+                .any(|name| rules.Item(&BSTR::from(*name)).is_ok())
+        }
     }
 
     fn cleanup_rules_internal(&self, rules: &INetFwRules) {
         for name in KS_ALL_RULE_NAMES {
-            unsafe {
-                let _ = rules.Remove(&BSTR::from(*name));
+            let bstr = BSTR::from(*name);
+            for _ in 0..MAX_DUPLICATE_RULE_REMOVALS {
+                unsafe {
+                    if rules.Item(&bstr).is_err() {
+                        break;
+                    }
+                    if rules.Remove(&bstr).is_err() {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -295,34 +488,54 @@ impl FirewallKillSwitch {
         app_name: Option<&str>,
         local_ports: Option<&str>,
         remote_ports: Option<&str>,
+        local_addrs: Option<&str>,
         remote_addrs: Option<&str>,
     ) -> Result<(), WindowsError> {
         unsafe {
-            let rule: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER)?;
+            let rule: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| diagnose_firewall_error(&format!("CoCreateInstance(NetFwRule:{})", name), &e))?;
 
-            rule.SetName(&BSTR::from(name))?;
-            rule.SetDescription(&BSTR::from("Managed by BusterVPN Kill Switch"))?;
-            rule.SetGrouping(&BSTR::from("BusterVPN"))?;
-            rule.SetEnabled(VARIANT_TRUE)?;
-            rule.SetDirection(NET_FW_RULE_DIR_OUT)?;
-            rule.SetAction(action)?;
-            rule.SetProfiles(NET_FW_PROFILE2_ALL.0)?;
-            rule.SetProtocol(protocol)?;
+            rule.SetName(&BSTR::from(name))
+                .map_err(|e| diagnose_firewall_error(&format!("SetName({})", name), &e))?;
+            rule.SetDescription(&BSTR::from("Managed by BusterVPN Kill Switch"))
+                .map_err(|e| diagnose_firewall_error(&format!("SetDescription({})", name), &e))?;
+            rule.SetGrouping(&BSTR::from("BusterVPN"))
+                .map_err(|e| diagnose_firewall_error(&format!("SetGrouping({})", name), &e))?;
+            rule.SetEnabled(VARIANT_TRUE)
+                .map_err(|e| diagnose_firewall_error(&format!("SetEnabled({})", name), &e))?;
+            rule.SetDirection(NET_FW_RULE_DIR_OUT)
+                .map_err(|e| diagnose_firewall_error(&format!("SetDirection({})", name), &e))?;
+            rule.SetAction(action)
+                .map_err(|e| diagnose_firewall_error(&format!("SetAction({})", name), &e))?;
+            rule.SetProfiles(NET_FW_PROFILE2_ALL.0)
+                .map_err(|e| diagnose_firewall_error(&format!("SetProfiles({})", name), &e))?;
+            rule.SetProtocol(protocol)
+                .map_err(|e| diagnose_firewall_error(&format!("SetProtocol({})", name), &e))?;
 
             if let Some(app) = app_name {
-                rule.SetApplicationName(&BSTR::from(app))?;
+                rule.SetApplicationName(&BSTR::from(app))
+                    .map_err(|e| diagnose_firewall_error(&format!("SetApplicationName({}, {})", name, app), &e))?;
             }
             if let Some(lp) = local_ports {
-                rule.SetLocalPorts(&BSTR::from(lp))?;
+                rule.SetLocalPorts(&BSTR::from(lp))
+                    .map_err(|e| diagnose_firewall_error(&format!("SetLocalPorts({}, {})", name, lp), &e))?;
             }
             if let Some(rp) = remote_ports {
-                rule.SetRemotePorts(&BSTR::from(rp))?;
+                rule.SetRemotePorts(&BSTR::from(rp))
+                    .map_err(|e| diagnose_firewall_error(&format!("SetRemotePorts({}, {})", name, rp), &e))?;
+            }
+            if let Some(la) = local_addrs {
+                rule.SetLocalAddresses(&BSTR::from(la))
+                    .map_err(|e| diagnose_firewall_error(&format!("SetLocalAddresses({}, {})", name, la), &e))?;
             }
             if let Some(ra) = remote_addrs {
-                rule.SetRemoteAddresses(&BSTR::from(ra))?;
+                rule.SetRemoteAddresses(&BSTR::from(ra))
+                    .map_err(|e| diagnose_firewall_error(&format!("SetRemoteAddresses({}, {})", name, ra), &e))?;
             }
 
-            rules.Add(&rule)?;
+            rules
+                .Add(&rule)
+                .map_err(|e| diagnose_firewall_error(&format!("INetFwRules::Add({})", name), &e))?;
             Ok(())
         }
     }
@@ -342,31 +555,156 @@ impl FirewallKillSwitch {
     }
 }
 
+pub fn sanitize_server_ips(server_ips: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut valid = Vec::new();
+    for raw in server_ips {
+        let trimmed = raw.trim();
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            if ip.is_loopback() || ip.is_unspecified() {
+                continue;
+            }
+            let normalized = ip.to_string();
+            if seen.insert(normalized.clone()) {
+                valid.push(normalized);
+            }
+        }
+    }
+    valid
+}
+
+fn query_scm_service_state(service_name: &str) -> String {
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+        SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    };
+
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT) else {
+            return "Unavailable".to_string();
+        };
+        if scm.is_invalid() {
+            return "Unavailable".to_string();
+        }
+
+        let name_w: Vec<u16> = service_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let svc = match OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS) {
+            Ok(h) if !h.is_invalid() => h,
+            _ => {
+                let _ = CloseServiceHandle(scm);
+                return "NotInstalled".to_string();
+            }
+        };
+
+        let mut status = SERVICE_STATUS::default();
+        let res = QueryServiceStatus(svc, &mut status);
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+
+        if res.is_err() {
+            return "Unknown".to_string();
+        }
+
+        match status.dwCurrentState {
+            SERVICE_RUNNING => "Running".to_string(),
+            SERVICE_STOPPED => "Stopped".to_string(),
+            SERVICE_START_PENDING => "StartPending".to_string(),
+            SERVICE_STOP_PENDING => "StopPending".to_string(),
+            other => format!("State({})", other.0),
+        }
+    }
+}
+
+pub fn format_firewall_hresult_diagnostic(
+    step: &str,
+    hr: u32,
+    win32_msg: &str,
+    bfe_state: &str,
+    mpssvc_state: &str,
+    elevated: bool,
+) -> String {
+    let hint = match hr {
+        0x80070005 => "Access denied (E_ACCESSDENIED): run BusterVPN or BusterVPNService with Administrator/SYSTEM privileges.",
+        0x800706D9 | 0x80070426 | 0x80070422 => {
+            "Windows Defender Firewall (mpssvc) or Base Filtering Engine (BFE) is stopped/disabled or overridden by third-party security software."
+        }
+        0x80070057 => "Invalid Windows Firewall rule parameter (E_INVALIDARG).",
+        0x80040154 => "Windows Firewall COM policy class is not registered (REGDB_E_CLASSNOTREG).",
+        _ if bfe_state != "Running" || mpssvc_state != "Running" => {
+            "Windows Firewall service dependency (BFE/mpssvc) is not running."
+        }
+        _ if !elevated => "Process is not elevated; administrative privileges are required.",
+        _ => "Check Windows Defender Firewall status and third-party antivirus/firewall overrides.",
+    };
+
+    format!(
+        "{} failed with HRESULT 0x{:08X} ({}) [elevated={}, BFE={}, mpssvc={}]. {}",
+        step,
+        hr,
+        win32_msg.trim(),
+        elevated,
+        bfe_state,
+        mpssvc_state,
+        hint
+    )
+}
+
+fn diagnose_firewall_error(step: &str, err: &windows::core::Error) -> WindowsError {
+    let hr = err.code().0 as u32;
+    let bfe_state = query_scm_service_state("BFE");
+    let mpssvc_state = query_scm_service_state("mpssvc");
+    let elevated = is_elevated();
+    let msg = format_firewall_hresult_diagnostic(
+        step,
+        hr,
+        &err.message(),
+        &bfe_state,
+        &mpssvc_state,
+        elevated,
+    );
+    tracing::error!("Windows Firewall Kill Switch error: {}", msg);
+    WindowsError::Firewall(msg)
+}
+
 fn svchost_path() -> PathBuf {
     let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     PathBuf::from(sys_root).join("System32").join("svchost.exe")
 }
 
 /// RAII Guard for COM initialization on the current thread.
-struct ComGuard;
+struct ComGuard {
+    should_uninit: bool,
+}
 
 impl ComGuard {
-    fn new() -> Result<Self, windows::core::Error> {
+    fn new() -> Result<Self, WindowsError> {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            // S_OK (0), S_FALSE (1, already initialized), or RPC_E_CHANGED_MODE (0x80010106) are all benign
-            if hr.is_err() && hr != HRESULT(1) && hr != HRESULT(0x80010106u32 as i32) {
-                return Err(windows::core::Error::from(hr));
+            if hr == S_OK || hr == S_FALSE {
+                Ok(Self {
+                    should_uninit: true,
+                })
+            } else if hr == RPC_E_CHANGED_MODE {
+                // Thread is already initialized as STA (e.g., Tauri/WebView2 thread);
+                // COM calls work on this thread and must NOT be balanced with CoUninitialize().
+                Ok(Self {
+                    should_uninit: false,
+                })
+            } else {
+                let err = windows::core::Error::from(hr);
+                Err(diagnose_firewall_error("CoInitializeEx(COINIT_MULTITHREADED)", &err))
             }
-            Ok(Self)
         }
     }
 }
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
         }
     }
 }
@@ -374,16 +712,96 @@ impl Drop for ComGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
 
     #[test]
     fn test_firewall_rule_constants() {
-        assert_eq!(KS_ALL_RULE_NAMES.len(), 10);
+        assert_eq!(KS_ALL_RULE_NAMES.len(), 11);
         assert!(KS_ALL_RULE_NAMES.contains(&"BusterVPN_KS_AllowLoopback"));
         assert!(KS_ALL_RULE_NAMES.contains(&"BusterVPN_KS_AllowServer"));
         assert!(KS_ALL_RULE_NAMES.contains(&"BusterVPN_KS_AllowTun"));
         assert!(KS_ALL_RULE_NAMES.contains(&"BusterVPN_KS_BlockAll"));
         assert!(KS_ALL_RULE_NAMES.contains(&"BusterVPN_KS_Loopback"));
         assert!(KS_ALL_RULE_NAMES.contains(&"BusterVPN_KS_Core"));
+        assert!(KS_ALL_RULE_NAMES.contains(&"BusterVPN_KS_Sidecar"));
         assert!(KS_ALL_RULE_NAMES.contains(&"BusterVPN_KS_Server"));
+    }
+
+    #[test]
+    fn test_com_guard_on_sta_and_mta_threads() {
+        let sta_handle = std::thread::spawn(|| unsafe {
+            let sta_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            assert!(sta_hr == S_OK || sta_hr == S_FALSE);
+
+            let guard = ComGuard::new().expect("ComGuard must succeed on STA thread");
+            assert!(!guard.should_uninit, "STA thread must not call CoUninitialize from ComGuard");
+            drop(guard);
+
+            CoUninitialize();
+        });
+        sta_handle.join().expect("STA thread panicked");
+
+        let mta_handle = std::thread::spawn(|| {
+            let guard = ComGuard::new().expect("ComGuard must succeed on fresh MTA thread");
+            assert!(guard.should_uninit, "Fresh MTA thread must uninitialize COM on drop");
+            drop(guard);
+        });
+        mta_handle.join().expect("MTA thread panicked");
+    }
+
+    #[test]
+    fn test_sanitize_server_ips() {
+        let input = vec![
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+            "0.0.0.0".to_string(),
+            " 1.1.1.1 ".to_string(),
+            "1.1.1.1".to_string(),
+            "not-an-ip".to_string(),
+            "2001:db8::1".to_string(),
+        ];
+        assert_eq!(
+            sanitize_server_ips(&input),
+            vec!["1.1.1.1".to_string(), "2001:db8::1".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_firewall_diagnostic_messages() {
+        let denied = format_firewall_hresult_diagnostic(
+            "put_DefaultOutboundAction",
+            0x80070005,
+            "Access is denied.",
+            "Running",
+            "Running",
+            false,
+        );
+        assert!(denied.contains("0x80070005"));
+        assert!(denied.contains("E_ACCESSDENIED"));
+        assert!(denied.contains("BFE=Running"));
+        assert!(denied.contains("mpssvc=Running"));
+
+        let svc_stopped = format_firewall_hresult_diagnostic(
+            "INetFwPolicy2::Rules",
+            0x800706D9,
+            "There are no more endpoints available from the endpoint mapper.",
+            "Running",
+            "Stopped",
+            true,
+        );
+        assert!(svc_stopped.contains("0x800706D9"));
+        assert!(svc_stopped.contains("mpssvc=Stopped"));
+        assert!(svc_stopped.contains("BFE"));
+
+        let invalid_arg = format_firewall_hresult_diagnostic(
+            "SetRemoteAddresses",
+            0x80070057,
+            "The parameter is incorrect.",
+            "Running",
+            "Running",
+            true,
+        );
+        assert!(invalid_arg.contains("0x80070057"));
+        assert!(invalid_arg.contains("E_INVALIDARG"));
     }
 }

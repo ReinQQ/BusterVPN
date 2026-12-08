@@ -2,7 +2,7 @@ export const translations = {
   ru: {
     // App & TitleBar
     'app.title': 'BusterVPN',
-    'app.version': 'v1.6.0-release',
+    'app.version': 'v1.6.1-release',
     'status.protected': 'Защищено',
     'status.connecting': 'Подключение...',
     'status.disconnected': 'Отключено',
@@ -197,7 +197,7 @@ export const translations = {
   en: {
     // App & TitleBar
     'app.title': 'BusterVPN',
-    'app.version': 'v1.6.0-release',
+    'app.version': 'v1.6.1-release',
     'status.protected': 'Protected',
     'status.connecting': 'Connecting...',
     'status.disconnected': 'Disconnected',

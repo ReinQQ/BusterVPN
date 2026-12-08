@@ -48,7 +48,7 @@ let mockSettings = {
 };
 
 let mockLogs = [
-  { level: 'info', stream: 'stdout', text: 'BusterVPN Core v1.6.0 initialized on Windows 11', message: 'BusterVPN Core v1.6.0 initialized on Windows 11', timestamp: new Date().toISOString() },
+  { level: 'info', stream: 'stdout', text: 'BusterVPN Core v1.6.1 initialized on Windows 11', message: 'BusterVPN Core v1.6.1 initialized on Windows 11', timestamp: new Date().toISOString() },
   { level: 'info', stream: 'stdout', text: 'Safe Job Object limits applied: KILL_ON_JOB_CLOSE', message: 'Safe Job Object limits applied: KILL_ON_JOB_CLOSE', timestamp: new Date().toISOString() },
   { level: 'info', stream: 'stdout', text: 'Ready to connect. All route engines stand by.', message: 'Ready to connect. All route engines stand by.', timestamp: new Date().toISOString() },
 ];
@@ -81,10 +81,12 @@ function mockInvoke(cmd, args) {
           else mockProfiles.push(args.profile);
           resolve();
           break;
-        case 'delete_profile':
-          mockProfiles = mockProfiles.filter((p) => p.id !== args.profile_id);
+        case 'delete_profile': {
+          const targetId = args.profileId || args.profile_id;
+          mockProfiles = mockProfiles.filter((p) => p.id !== targetId);
           resolve();
           break;
+        }
         case 'get_subscriptions':
           resolve(mockSubscriptions);
           break;
@@ -120,12 +122,14 @@ function mockInvoke(cmd, args) {
           mockSettings = { ...mockSettings, ...args.settings };
           resolve();
           break;
-        case 'ping_profile':
+        case 'ping_profile': {
           const ping = Math.floor(Math.random() * 40) + 25;
-          const prof = mockProfiles.find((p) => p.id === args.profile_id);
+          const targetId = args.profileId || args.profile_id;
+          const prof = mockProfiles.find((p) => p.id === targetId);
           if (prof) prof.last_latency_ms = ping;
           resolve(ping);
           break;
+        }
         case 'ping_all_profiles':
           const resMap = {};
           for (const p of mockProfiles) {
@@ -196,8 +200,8 @@ function mockInvoke(cmd, args) {
         case 'check_update':
           resolve({
             update_available: false,
-            current_version: '1.6.0',
-            latest_version: '1.6.0',
+            current_version: '1.6.1',
+            latest_version: '1.6.1',
             download_url: null,
             release_notes: null,
           });

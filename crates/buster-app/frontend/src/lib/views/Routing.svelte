@@ -1,4 +1,5 @@
 <script>
+  import { onDestroy } from 'svelte';
   import { vpnStore } from '../stores/vpn.svelte.js';
   import { toast } from '../stores/toast.svelte.js';
   import { t } from '../stores/locale.svelte.js';
@@ -44,6 +45,13 @@
   let isReapplying = $state(false);
 
   let reconnectTimer = null;
+
+  onDestroy(() => {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  });
 
   function extractBasename(raw) {
     const trimmed = String(raw || '').trim().replace(/^["']|["']$/g, '').trim();
@@ -126,7 +134,12 @@
 
   async function saveAndAutoApplySplit() {
     if (!vpnStore.settings) return;
-    await api.saveSettings(vpnStore.settings);
+    try {
+      await api.saveSettings(vpnStore.settings);
+    } catch (e) {
+      toast.error(`${e?.message || e}`, t('routing.split_title'));
+      return;
+    }
 
     if (vpnStore.status === 'connected') {
       if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -220,23 +233,41 @@
 
   async function handleToggleTun(enabled) {
     if (!vpnStore.settings) return;
+    const prev = vpnStore.settings.is_tun_enabled;
     vpnStore.settings.is_tun_enabled = enabled;
-    await api.saveSettings(vpnStore.settings);
-    toast.info(enabled ? t('toast.tun_on') : t('toast.tun_off'), 'Network');
+    try {
+      await api.saveSettings(vpnStore.settings);
+      toast.info(enabled ? t('toast.tun_on') : t('toast.tun_off'), 'Network');
+    } catch (e) {
+      vpnStore.settings.is_tun_enabled = prev;
+      toast.error(`${e?.message || e}`, 'Network');
+    }
   }
 
   async function handleToggleProxy(enabled) {
     if (!vpnStore.settings) return;
+    const prev = vpnStore.settings.is_system_proxy_enabled;
     vpnStore.settings.is_system_proxy_enabled = enabled;
-    await api.saveSettings(vpnStore.settings);
-    toast.info(enabled ? t('toast.proxy_on') : t('toast.proxy_off'), 'Network');
+    try {
+      await api.saveSettings(vpnStore.settings);
+      toast.info(enabled ? t('toast.proxy_on') : t('toast.proxy_off'), 'Network');
+    } catch (e) {
+      vpnStore.settings.is_system_proxy_enabled = prev;
+      toast.error(`${e?.message || e}`, 'Network');
+    }
   }
 
   async function handleToggleBypassLan(enabled) {
     if (!vpnStore.settings) return;
     const val = typeof enabled === 'boolean' ? enabled : enabled?.target?.checked;
+    const prev = vpnStore.settings.bypass_local_networks;
     vpnStore.settings.bypass_local_networks = val;
-    await api.saveSettings(vpnStore.settings);
+    try {
+      await api.saveSettings(vpnStore.settings);
+    } catch (e) {
+      vpnStore.settings.bypass_local_networks = prev;
+      toast.error(`${e?.message || e}`, 'Routing');
+    }
   }
 
   async function handleAddRule() {
@@ -249,19 +280,31 @@
       enabled: true,
       created_at_utc: new Date().toISOString(),
     };
+    vpnStore.settings.routing_rules ||= [];
     vpnStore.settings.routing_rules.push(rule);
-    await api.saveSettings(vpnStore.settings);
-    toast.success(`Rule "${rule.value}" added`, 'Routing');
-    newRuleValue = '';
+    try {
+      await api.saveSettings(vpnStore.settings);
+      toast.success(`Rule "${rule.value}" added`, 'Routing');
+      newRuleValue = '';
+    } catch (e) {
+      vpnStore.settings.routing_rules = vpnStore.settings.routing_rules.filter((r) => r.id !== rule.id);
+      toast.error(`${e?.message || e}`, 'Routing');
+    }
   }
 
   async function handleDeleteRule(id) {
     if (!vpnStore.settings) return;
-    const rule = vpnStore.settings.routing_rules.find((r) => r.id === id);
-    vpnStore.settings.routing_rules = vpnStore.settings.routing_rules.filter((r) => r.id !== id);
-    await api.saveSettings(vpnStore.settings);
-    if (rule) {
-      toast.info(`Rule "${rule.value}" removed`, 'Routing');
+    const prevRules = vpnStore.settings.routing_rules || [];
+    const rule = prevRules.find((r) => r.id === id);
+    vpnStore.settings.routing_rules = prevRules.filter((r) => r.id !== id);
+    try {
+      await api.saveSettings(vpnStore.settings);
+      if (rule) {
+        toast.info(`Rule "${rule.value}" removed`, 'Routing');
+      }
+    } catch (e) {
+      vpnStore.settings.routing_rules = prevRules;
+      toast.error(`${e?.message || e}`, 'Routing');
     }
   }
 </script>

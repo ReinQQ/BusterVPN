@@ -10,4 +10,6 @@ pub enum WindowsError {
     MissingProcessHandle,
     #[error("Process start error: {0}")]
     ProcessStart(String),
+    #[error("Windows Firewall error: {0}")]
+    Firewall(String),
 }

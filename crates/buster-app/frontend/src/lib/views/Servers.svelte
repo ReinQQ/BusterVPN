@@ -31,9 +31,14 @@
   async function handlePingAll() {
     isPingingAll = true;
     toast.info(t('toast.ping_started'), 'Ping');
-    await vpnStore.pingAll();
-    isPingingAll = false;
-    toast.success(t('toast.ping_finished'), 'Ping');
+    try {
+      await vpnStore.pingAll();
+      toast.success(t('toast.ping_finished'), 'Ping');
+    } catch (e) {
+      toast.error(e?.message || String(e || ''), 'Ping');
+    } finally {
+      isPingingAll = false;
+    }
   }
 
   async function handleToggleFavorite(profile, e) {
@@ -41,15 +46,25 @@
       e.stopPropagation();
       e.preventDefault();
     }
-    profile.is_favorite = !profile.is_favorite;
-    await api.saveProfile(profile);
+    const prev = profile.is_favorite;
+    profile.is_favorite = !prev;
+    try {
+      await api.saveProfile(profile);
+    } catch (err) {
+      profile.is_favorite = prev;
+      toast.error(err?.message || String(err || ''), 'Ошибка');
+    }
   }
 
   async function handleSelectServer(profile) {
     vpnStore.activeProfileId = profile.id;
     if (vpnStore.isConnected) {
       toast.info(t('toast.switched_server', { name: profile.name }), 'Server');
-      await vpnStore.connect(profile.id);
+      try {
+        await vpnStore.connect(profile.id);
+      } catch (e) {
+        toast.error(e?.message || String(e || ''), 'Error');
+      }
     }
   }
 
