@@ -29,7 +29,6 @@ SetCompressorDictSize 32
 Name "${APP_NAME} ${APP_VERSION}"
 OutFile "${OUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\BusterVPN"
-InstallDirRegKey HKCU "${UNINSTALL_REG_KEY}" "InstallLocation"
 RequestExecutionLevel admin
 ShowInstDetails show
 ShowUnInstDetails show
@@ -41,6 +40,7 @@ ShowUnInstDetails show
 
 ; Installer pages
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE OnDirectoryLeave
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
@@ -64,26 +64,266 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${APP_VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "© ${APP_PUBLISHER}"
 
+; Strips surrounding quotes/spaces and trailing backslashes; returns "" if invalid chars remain.
+Function SanitizeDirPath
+  Exch $R0
+  Push $R1
+  Push $R2
+  Push $R3
+
+  ; Trim leading spaces and double quotes
+  ${Do}
+    StrCpy $R1 $R0 1
+    ${If} $R1 == " "
+    ${OrIf} $R1 == '$\"'
+    ${OrIf} $R1 == "$\t"
+      StrCpy $R0 $R0 "" 1
+    ${Else}
+      ${ExitDo}
+    ${EndIf}
+  ${Loop}
+
+  ; Trim trailing spaces, double quotes, and backslashes
+  ${Do}
+    StrLen $R2 $R0
+    ${If} $R2 == 0
+      ${ExitDo}
+    ${EndIf}
+    StrCpy $R1 $R0 1 -1
+    ${If} $R1 == " "
+    ${OrIf} $R1 == '$\"'
+    ${OrIf} $R1 == "$\t"
+    ${OrIf} $R1 == "\"
+      StrCpy $R0 $R0 -1
+    ${Else}
+      ${ExitDo}
+    ${EndIf}
+  ${Loop}
+
+  ; Reject empty or relative/invalid paths (must contain drive colon at index 1 and no forbidden chars)
+  StrLen $R2 $R0
+  ${If} $R2 < 3
+    StrCpy $R0 ""
+  ${Else}
+    StrCpy $R1 $R0 1 1
+    ${If} $R1 != ":"
+      StrCpy $R0 ""
+    ${EndIf}
+  ${EndIf}
+
+  ${If} $R0 != ""
+    StrLen $R2 $R0
+    StrCpy $R3 0
+    ${DoWhile} $R3 < $R2
+      StrCpy $R1 $R0 1 $R3
+      ${If} $R1 == '$\"'
+      ${OrIf} $R1 == "<"
+      ${OrIf} $R1 == ">"
+      ${OrIf} $R1 == "|"
+      ${OrIf} $R1 == "?"
+      ${OrIf} $R1 == "*"
+        StrCpy $R0 ""
+        ${ExitDo}
+      ${EndIf}
+      IntOp $R3 $R3 + 1
+    ${Loop}
+  ${EndIf}
+
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Exch $R0
+FunctionEnd
+
+; Extracts the parent directory from an UninstallString value (stripping quotes and arguments).
+Function ParentDirFromUninstallString
+  Exch $R0
+  Push $R1
+  Push $R2
+  Push $R3
+
+  ; Trim leading spaces
+  ${Do}
+    StrCpy $R1 $R0 1
+    ${If} $R1 == " "
+    ${OrIf} $R1 == "$\t"
+      StrCpy $R0 $R0 "" 1
+    ${Else}
+      ${ExitDo}
+    ${EndIf}
+  ${Loop}
+
+  ; If quoted, extract inside the first pair of quotes; otherwise strip after ".exe" or first space
+  StrCpy $R1 $R0 1
+  ${If} $R1 == '$\"'
+    StrCpy $R0 $R0 "" 1
+    StrLen $R2 $R0
+    StrCpy $R3 0
+    ${DoWhile} $R3 < $R2
+      StrCpy $R1 $R0 1 $R3
+      ${If} $R1 == '$\"'
+        StrCpy $R0 $R0 $R3
+        ${ExitDo}
+      ${EndIf}
+      IntOp $R3 $R3 + 1
+    ${Loop}
+  ${Else}
+    StrLen $R2 $R0
+    StrCpy $R3 0
+    ${DoWhile} $R3 < $R2
+      StrCpy $R1 $R0 4 $R3
+      ${If} $R1 == ".exe"
+        IntOp $R3 $R3 + 4
+        StrCpy $R0 $R0 $R3
+        ${ExitDo}
+      ${EndIf}
+      IntOp $R3 $R3 + 1
+    ${Loop}
+  ${EndIf}
+
+  ; Strip filename back to last backslash
+  ${Do}
+    StrLen $R2 $R0
+    ${If} $R2 == 0
+      ${ExitDo}
+    ${EndIf}
+    StrCpy $R1 $R0 1 -1
+    ${If} $R1 == "\"
+      StrCpy $R0 $R0 -1
+      ${ExitDo}
+    ${EndIf}
+    StrCpy $R0 $R0 -1
+  ${Loop}
+
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Exch $R0
+FunctionEnd
+
+; Returns "" on stack if path points to user-data dir or is invalid; otherwise returns sanitized path.
+Function AcceptSafeInstallDir
+  Exch $R0
+  Push $R1
+
+  Push $R0
+  Call SanitizeDirPath
+  Pop $R0
+
+  ${If} $R0 != ""
+    Push "$LOCALAPPDATA\BusterVPN"
+    Call SanitizeDirPath
+    Pop $R1
+    StrCmp $R0 $R1 0 +2
+      StrCpy $R0 ""
+  ${EndIf}
+
+  ${If} $R0 != ""
+    Push "$LOCALAPPDATA\app.bustervpn.client"
+    Call SanitizeDirPath
+    Pop $R1
+    StrCmp $R0 $R1 0 +2
+      StrCpy $R0 ""
+  ${EndIf}
+
+  Pop $R1
+  Exch $R0
+FunctionEnd
+
+Function OnDirectoryLeave
+  Push $0
+  Push $1
+
+  Push $INSTDIR
+  Call SanitizeDirPath
+  Pop $0
+  ${If} $0 == ""
+    MessageBox MB_ICONEXCLAMATION|MB_OK "Указан недопустимый путь установки. Выберите другую папку (например, $LOCALAPPDATA\Programs\BusterVPN)."
+    StrCpy $INSTDIR "$LOCALAPPDATA\Programs\BusterVPN"
+    Pop $1
+    Pop $0
+    Abort
+  ${EndIf}
+
+  Push $0
+  Call AcceptSafeInstallDir
+  Pop $1
+  ${If} $1 == ""
+    MessageBox MB_ICONEXCLAMATION|MB_OK "Нельзя устанавливать BusterVPN в папку данных пользователя ($LOCALAPPDATA\BusterVPN). Выберите другую папку, чтобы сохранить ваши профили и настройки."
+    StrCpy $INSTDIR "$LOCALAPPDATA\Programs\BusterVPN"
+    Pop $1
+    Pop $0
+    Abort
+  ${EndIf}
+
+  StrCpy $INSTDIR $1
+  Pop $1
+  Pop $0
+FunctionEnd
+
 Function .onInit
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP|MB_OK "BusterVPN ${APP_VERSION} requires 64-bit Windows (x64)."
     Abort
   ${EndIf}
 
-  ; Detect an existing v1.6.1 / v2.x installation directory so upgrades replace cleanly in place.
+  ; Always start from the clean unquoted default outside the user-data directory.
+  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\BusterVPN"
+
+  ; Detect an existing v1.6.1 / v2.x installation directory safely (stripping quotes and blocking user-data path).
   ReadRegStr $0 HKCU "${UNINSTALL_REG_KEY}" "InstallLocation"
+  ${If} $0 != ""
+    Push $0
+    Call AcceptSafeInstallDir
+    Pop $0
+  ${EndIf}
   ${If} $0 == ""
     ReadRegStr $0 HKLM "${UNINSTALL_REG_KEY}" "InstallLocation"
+    ${If} $0 != ""
+      Push $0
+      Call AcceptSafeInstallDir
+      Pop $0
+    ${EndIf}
   ${EndIf}
   ${If} $0 == ""
     ReadRegStr $0 HKLM "${LEGACY_INNO_KEY}" "InstallLocation"
+    ${If} $0 != ""
+      Push $0
+      Call AcceptSafeInstallDir
+      Pop $0
+    ${EndIf}
   ${EndIf}
   ${If} $0 == ""
     ReadRegStr $0 HKCU "${LEGACY_INNO_KEY}" "InstallLocation"
+    ${If} $0 != ""
+      Push $0
+      Call AcceptSafeInstallDir
+      Pop $0
+    ${EndIf}
   ${EndIf}
   ${If} $0 == ""
     ReadRegStr $0 HKLM "Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\BusterVPN_is1" "InstallLocation"
+    ${If} $0 != ""
+      Push $0
+      Call AcceptSafeInstallDir
+      Pop $0
+    ${EndIf}
   ${EndIf}
+
+  ; Fallback to UninstallString parent directory if InstallLocation was empty or rejected.
+  ${If} $0 == ""
+    ReadRegStr $0 HKCU "${UNINSTALL_REG_KEY}" "UninstallString"
+    ${If} $0 == ""
+      ReadRegStr $0 HKLM "${UNINSTALL_REG_KEY}" "UninstallString"
+    ${EndIf}
+    ${If} $0 != ""
+      Push $0
+      Call ParentDirFromUninstallString
+      Call AcceptSafeInstallDir
+      Pop $0
+    ${EndIf}
+  ${EndIf}
+
   ${If} $0 != ""
     StrCpy $INSTDIR $0
   ${EndIf}
