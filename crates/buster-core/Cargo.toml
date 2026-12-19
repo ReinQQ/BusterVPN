@@ -5,6 +5,10 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+default = ["client-services"]
+client-services = ["dep:tokio", "dep:reqwest", "dep:anyhow", "dep:sha2"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -17,3 +21,7 @@ percent-encoding.workspace = true
 regex.workspace = true
 chrono.workspace = true
 tracing.workspace = true
+tokio = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }

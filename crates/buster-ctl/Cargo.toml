@@ -10,7 +10,7 @@ name = "busterctl"
 path = "src/main.rs"
 
 [dependencies]
-buster-core = { path = "../buster-core" }
+buster-core = { path = "../buster-core", default-features = false }
 buster-windows = { path = "../buster-windows" }
 tokio.workspace = true
 serde_json.workspace = true

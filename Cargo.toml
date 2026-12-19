@@ -4,16 +4,15 @@ members = [
     "crates/buster-windows",
     "crates/buster-service",
     "crates/buster-ctl",
-    "crates/buster-app",
+    "crates/buster-ffi",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "1.6.1"
+version = "2.0.0"
 edition = "2021"
 authors = ["BusterVPN Team"]
 license = "MIT"
-repository = "https://github.com/ReinQQ/BusterVPN"
 
 [workspace.dependencies]
 tokio = { version = "1.40", features = ["full"] }
@@ -36,8 +35,6 @@ windows = "0.58"
 windows-service = "0.8.0"
 winreg = "0.52"
 sha2 = "0.10"
-buster-core = { path = "crates/buster-core" }
-buster-windows = { path = "crates/buster-windows" }
 
 [profile.release]
 opt-level = 3

@@ -7,12 +7,33 @@ use crate::models::{
 };
 use crate::models::profile::ParsedServer;
 
+/// External IP lookup and leak-check domains that must ALWAYS traverse the VPN proxy tunnel
+/// across all routing modes (AllTraffic, AllExceptRu, and OnlySelectedApps).
+pub const IP_AND_LEAK_CHECK_DOMAINS: &[&str] = &[
+    "ipwho.is",
+    "api.ipify.org",
+    "api4.ipify.org",
+    "ip-api.com",
+    "ifconfig.me",
+    "icanhazip.com",
+    "ipinfo.io",
+    "stun.l.google.com",
+    "stun.cloudflare.com",
+];
+
+/// Control-plane hosts for BusterVPN app updates and subscriptions.
+pub const BUSTER_CONTROL_DOMAINS: &[&str] = &[
+    "vpn.buster.gripe",
+    "buster.gripe",
+];
+
 pub struct SingboxBuildParams<'a> {
     pub server: &'a ParsedServer,
     pub routing_mode: RoutingMode,
     pub socks_port: u16,
     pub http_port: u16,
     pub bypass_local_networks: bool,
+    pub bypass_ru: bool,
     pub block_quic: bool,
     pub routing_rules: &'a [RoutingRule],
     pub split_tunneling: Option<SplitTunnelingConfig>,
@@ -31,6 +52,7 @@ impl<'a> SingboxBuildParams<'a> {
             socks_port: 10808,
             http_port: 10809,
             bypass_local_networks: true,
+            bypass_ru: true,
             block_quic: true,
             routing_rules: &[],
             split_tunneling: None,
@@ -55,22 +77,9 @@ pub fn build_singbox_config(params: &SingboxBuildParams) -> Result<String, Confi
         }),
     );
 
-    // 2. DNS block
-    let remote_dns_server = params
-        .dns_servers
-        .as_ref()
-        .and_then(|list| list.first())
-        .map(|s| {
-            s.trim_start_matches("https://")
-                .trim_start_matches("http://")
-                .trim_start_matches("udp://")
-                .trim_start_matches("tcp://")
-                .split('/')
-                .next()
-                .unwrap_or("1.1.1.1")
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or("1.1.1.1");
+    // 2. DNS block: always use reliable leak-safe default DNS (proxied 1.1.1.1 + direct 77.88.8.8 for RU/local)
+    let _ = &params.dns_servers;
+    let remote_dns_server = "1.1.1.1";
 
     let clean_path = |p: &std::path::Path| -> String {
         let s = p.to_string_lossy().to_string();
@@ -131,6 +140,12 @@ pub fn build_singbox_config(params: &SingboxBuildParams) -> Result<String, Confi
 
     let mut dns_rules = Vec::new();
 
+    // 1. Always resolve IP lookup and STUN/leak-check domains through tunnel DNS so ISP DNS is never queried.
+    dns_rules.push(json!({
+        "domain": IP_AND_LEAK_CHECK_DOMAINS,
+        "server": "remote"
+    }));
+
     if let Some((SplitTunnelMode::ProxySelected, ref expanded_names, ref path_regexes)) = active_split {
         if !path_regexes.is_empty() {
             dns_rules.push(json!({
@@ -154,7 +169,13 @@ pub fn build_singbox_config(params: &SingboxBuildParams) -> Result<String, Confi
         }));
     }
 
-    if !is_proxy_selected {
+    // Control-plane update/subscription domains resolve directly via local DNS.
+    dns_rules.push(json!({
+        "domain": BUSTER_CONTROL_DOMAINS,
+        "server": "local"
+    }));
+
+    if !is_proxy_selected && params.bypass_ru {
         // Rule-sets or domain suffixes for local bypass
         if has_srs {
             dns_rules.push(json!({
@@ -298,12 +319,38 @@ pub fn build_singbox_config(params: &SingboxBuildParams) -> Result<String, Confi
     rules.push(json!({ "action": "sniff" }));
     // 2. DNS hijacking
     rules.push(json!({ "protocol": "dns", "action": "hijack-dns" }));
-    // 3. Internal loop-prevention rule for BusterVPN & engine binaries
+    // 3. Top-priority IP lookup & leak-check domains ALWAYS route through proxy across ALL modes
+    //    (AllTraffic, AllExceptRu, and OnlySelectedApps), before any client process_name or geo bypass.
     rules.push(json!({
-        "process_name": ["xray.exe", "sing-box.exe", "buster-service.exe", "buster-app.exe"],
+        "domain": IP_AND_LEAK_CHECK_DOMAINS,
+        "outbound": "proxy"
+    }));
+    // 4. Route UDP STUN traffic through proxy across ALL modes so WebRTC/STUN probes see the VPN exit IP.
+    rules.push(json!({
+        "port": [3478, 19302],
+        "network": "udp",
+        "outbound": "proxy"
+    }));
+    // 5. Internal loop-prevention rule strictly for core/service engine binaries (never blanket-bypassing the UI client).
+    rules.push(json!({
+        "process_name": [
+            "xray.exe",
+            "sing-box.exe",
+            "buster-service.exe"
+        ],
         "outbound": "direct"
     }));
-    // 4. Private LAN bypass
+    // 6. Narrowly-scoped UI client direct bypass ONLY for BusterVPN update & subscription hosts.
+    rules.push(json!({
+        "process_name": [
+            "buster-app.exe",
+            "BusterVPN.exe",
+            "bustervpn.exe"
+        ],
+        "domain": BUSTER_CONTROL_DOMAINS,
+        "outbound": "direct"
+    }));
+    // 7. Private LAN bypass
     if params.bypass_local_networks {
         rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
     }
@@ -352,36 +399,32 @@ pub fn build_singbox_config(params: &SingboxBuildParams) -> Result<String, Confi
         }
     }
 
-    if !is_proxy_selected {
-        if params.block_quic {
-            rules.push(json!({
-                "port": 443,
-                "network": "udp",
-                "action": "reject"
-            }));
-        }
-
-        // Route UDP STUN traffic through proxy so external STUN probes see VPN exit IP
+    if !is_proxy_selected && params.block_quic {
         rules.push(json!({
-            "port": [3478, 19302],
+            "port": 443,
             "network": "udp",
-            "outbound": "proxy"
+            "action": "reject"
         }));
     }
 
-    if has_srs {
-        rules.push(json!({
-            "rule_set": ["geosite-ru", "geoip-ru"],
-            "outbound": "direct"
-        }));
-    } else {
-        rules.push(json!({
-            "domain_suffix": [".ru", ".su", ".xn--p1ai", ".by", ".kz"],
-            "outbound": "direct"
-        }));
+    if params.bypass_ru {
+        if has_srs {
+            rules.push(json!({
+                "rule_set": ["geosite-ru", "geoip-ru"],
+                "outbound": "direct"
+            }));
+        } else {
+            rules.push(json!({
+                "domain_suffix": [".ru", ".su", ".xn--p1ai", ".by", ".kz"],
+                "outbound": "direct"
+            }));
+        }
     }
 
     for rule in params.routing_rules {
+        if !rule.enabled {
+            continue;
+        }
         let (is_block, target_outbound) = match rule.action {
             RoutingAction::Direct => (false, "direct"),
             RoutingAction::Proxy => (false, "proxy"),
@@ -390,40 +433,52 @@ pub fn build_singbox_config(params: &SingboxBuildParams) -> Result<String, Confi
 
         match rule.match_type {
             RoutingMatchType::DomainSuffix => {
+                let normalized = crate::models::to_idn_ascii(&rule.value);
+                if normalized.is_empty() {
+                    continue;
+                }
                 if is_block {
                     rules.push(json!({
-                        "domain_suffix": [rule.value],
+                        "domain_suffix": [normalized],
                         "action": "reject"
                     }));
                 } else {
                     rules.push(json!({
-                        "domain_suffix": [rule.value],
+                        "domain_suffix": [normalized],
                         "outbound": target_outbound
                     }));
                 }
             }
             RoutingMatchType::DomainKeyword => {
+                let normalized = rule.value.trim();
+                if normalized.is_empty() {
+                    continue;
+                }
                 if is_block {
                     rules.push(json!({
-                        "domain_keyword": [rule.value],
+                        "domain_keyword": [normalized],
                         "action": "reject"
                     }));
                 } else {
                     rules.push(json!({
-                        "domain_keyword": [rule.value],
+                        "domain_keyword": [normalized],
                         "outbound": target_outbound
                     }));
                 }
             }
             RoutingMatchType::IpCidr => {
+                let normalized = rule.value.trim();
+                if normalized.is_empty() {
+                    continue;
+                }
                 if is_block {
                     rules.push(json!({
-                        "ip_cidr": [rule.value],
+                        "ip_cidr": [normalized],
                         "action": "reject"
                     }));
                 } else {
                     rules.push(json!({
-                        "ip_cidr": [rule.value],
+                        "ip_cidr": [normalized],
                         "outbound": target_outbound
                     }));
                 }
@@ -897,24 +952,37 @@ mod tests {
         assert_eq!(proxy["server_port"], 10810);
         assert_eq!(proxy["version"], "5");
 
-        // Route checks (exact priority order: sniff, hijack-dns, internal loop-prevention, private LAN, server bypass, QUIC, STUN)
+        // Route checks (exact priority order: sniff, hijack-dns, IP/leak proxy, STUN proxy, engine loop-prevention, scoped client updates, private LAN, server bypass, QUIC)
         assert_eq!(v["route"]["default_domain_resolver"], "local");
         assert_eq!(v["route"]["final"], "proxy");
         assert_eq!(v["route"]["rules"][0]["action"], "sniff");
         assert_eq!(v["route"]["rules"][1]["protocol"], "dns");
         assert_eq!(v["route"]["rules"][1]["action"], "hijack-dns");
+        assert_eq!(v["route"]["rules"][2]["domain"], json!(IP_AND_LEAK_CHECK_DOMAINS));
+        assert_eq!(v["route"]["rules"][2]["outbound"], "proxy");
+        assert_eq!(v["route"]["rules"][3]["network"], "udp");
+        assert_eq!(v["route"]["rules"][3]["port"], json!([3478, 19302]));
+        assert_eq!(v["route"]["rules"][3]["outbound"], "proxy");
         assert_eq!(
-            v["route"]["rules"][2]["process_name"],
-            json!(["xray.exe", "sing-box.exe", "buster-service.exe", "buster-app.exe"])
+            v["route"]["rules"][4]["process_name"],
+            json!([
+                "xray.exe",
+                "sing-box.exe",
+                "buster-service.exe"
+            ])
         );
-        assert_eq!(v["route"]["rules"][2]["outbound"], "direct");
-        assert_eq!(v["route"]["rules"][3]["ip_is_private"], true);
-        assert_eq!(v["route"]["rules"][3]["outbound"], "direct");
-        assert_eq!(v["route"]["rules"][4]["domain"][0], "reality.example.com");
         assert_eq!(v["route"]["rules"][4]["outbound"], "direct");
-        assert_eq!(v["route"]["rules"][5]["action"], "reject");
-        assert_eq!(v["route"]["rules"][6]["network"], "udp");
-        assert_eq!(v["route"]["rules"][6]["outbound"], "proxy");
+        assert_eq!(
+            v["route"]["rules"][5]["process_name"],
+            json!(["buster-app.exe", "BusterVPN.exe", "bustervpn.exe"])
+        );
+        assert_eq!(v["route"]["rules"][5]["domain"], json!(BUSTER_CONTROL_DOMAINS));
+        assert_eq!(v["route"]["rules"][5]["outbound"], "direct");
+        assert_eq!(v["route"]["rules"][6]["ip_is_private"], true);
+        assert_eq!(v["route"]["rules"][6]["outbound"], "direct");
+        assert_eq!(v["route"]["rules"][7]["domain"][0], "reality.example.com");
+        assert_eq!(v["route"]["rules"][7]["outbound"], "direct");
+        assert_eq!(v["route"]["rules"][8]["action"], "reject");
     }
 
     #[test]
@@ -936,10 +1004,12 @@ mod tests {
         assert!(addresses.iter().any(|a| a == "172.19.0.1/30"));
         assert!(addresses.iter().any(|a| a == "fdfe:dcba:9876::1/126"));
 
-        // DNS checks
+        // DNS checks: rule 0 routes IP/leak domains to remote, rule 1 resolves server domain via local
         assert!(v["dns"]["servers"][1].get("detour").is_none());
         assert_eq!(v["dns"]["servers"][1]["server"], "77.88.8.8");
-        assert_eq!(v["dns"]["rules"][0]["domain"][0], "reality.example.com");
+        assert_eq!(v["dns"]["rules"][0]["domain"], json!(IP_AND_LEAK_CHECK_DOMAINS));
+        assert_eq!(v["dns"]["rules"][0]["server"], "remote");
+        assert_eq!(v["dns"]["rules"][1]["domain"][0], "reality.example.com");
 
         // Xray sidecar Reality checks
         let xray_str = build_xray_vless_detour_config_from_parsed(&parsed, 10810).expect("Build Xray detour");
@@ -996,9 +1066,21 @@ mod tests {
         assert_eq!(reality["shortId"], sid);
         assert_eq!(reality["fingerprint"], "chrome");
 
-        // Verify DNS rule for VPN server host
-        assert_eq!(v["dns"]["rules"][0]["domain"][0], "vpn.buster.gripe");
-        assert_eq!(v["dns"]["rules"][0]["server"], "local");
+        // Verify DNS rules: IP/leak-check domains resolve via tunnel ("remote"),
+        // while control & VPN server host resolve via "local"
+        let dns_rules = v["dns"]["rules"].as_array().expect("dns rules");
+        assert_eq!(dns_rules[0]["server"], "remote");
+        assert!(dns_rules[0]["domain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d == "ipwho.is"));
+        assert!(dns_rules.iter().any(|r| {
+            r["server"] == "local"
+                && r["domain"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|d| d == "vpn.buster.gripe"))
+        }));
     }
 
     #[test]
@@ -1072,7 +1154,7 @@ mod tests {
             ("AnyTLS", "anytls://anytls_password@anytls.example.com:443?sni=anytls.example.com#AnyTLSTest"),
         ];
 
-        let cores_dir = std::path::Path::new(r"C:\BUSTERVPN\antivpnv2\crates\buster-app\cores");
+        let cores_dir = std::path::Path::new(r"C:\BUSTERVPN\antivpnv2\cores");
         let singbox_exe = cores_dir.join("sing-box.exe");
 
         if !singbox_exe.is_file() {
@@ -1130,11 +1212,30 @@ mod tests {
         assert_eq!(proxy["version"], "5");
         assert_eq!(v["route"]["rules"][0]["action"], "sniff");
         assert_eq!(v["route"]["rules"][1]["action"], "hijack-dns");
+        assert_eq!(v["route"]["rules"][2]["outbound"], "proxy");
+        assert_eq!(v["route"]["rules"][3]["outbound"], "proxy");
         assert_eq!(
-            v["route"]["rules"][2]["process_name"],
-            json!(["xray.exe", "sing-box.exe", "buster-service.exe", "buster-app.exe"])
+            v["route"]["rules"][4]["process_name"],
+            json!([
+                "xray.exe",
+                "sing-box.exe",
+                "buster-service.exe"
+            ])
         );
-        assert_eq!(v["route"]["rules"][2]["outbound"], "direct");
+        assert_eq!(v["route"]["rules"][4]["outbound"], "direct");
+        assert_eq!(
+            v["route"]["rules"][5]["process_name"],
+            json!([
+                "buster-app.exe",
+                "BusterVPN.exe",
+                "bustervpn.exe"
+            ])
+        );
+        assert_eq!(
+            v["route"]["rules"][5]["domain"],
+            json!(["vpn.buster.gripe", "buster.gripe"])
+        );
+        assert_eq!(v["route"]["rules"][5]["outbound"], "direct");
 
         // 2. Without detour port: returns explicit Err (zero fallback to native sing-box VLESS)
         let mut params_no_detour = SingboxBuildParams::new(&parsed, RoutingMode::Tun);
@@ -1175,7 +1276,7 @@ mod tests {
         assert_eq!(v["outbounds"][1]["protocol"], "freedom");
 
         // Verify with bundled xray.exe if present
-        let cores_dir = std::path::Path::new(r"C:\BUSTERVPN\antivpnv2\crates\buster-app\cores");
+        let cores_dir = std::path::Path::new(r"C:\BUSTERVPN\antivpnv2\cores");
         let xray_exe = cores_dir.join("xray.exe");
         if xray_exe.is_file() {
             let temp_cfg = std::env::temp_dir().join("test_detour_xray.json");
@@ -1221,32 +1322,43 @@ mod tests {
         assert_eq!(bv["dns"]["final"], "remote");
         assert_eq!(b_rules[0]["action"], "sniff");
         assert_eq!(b_rules[1]["action"], "hijack-dns");
+        assert_eq!(b_rules[2]["outbound"], "proxy");
+        assert_eq!(b_rules[3]["outbound"], "proxy");
         assert_eq!(
-            b_rules[2]["process_name"],
-            json!(["xray.exe", "sing-box.exe", "buster-service.exe", "buster-app.exe"])
+            b_rules[4]["process_name"],
+            json!([
+                "xray.exe",
+                "sing-box.exe",
+                "buster-service.exe"
+            ])
         );
-        assert_eq!(b_rules[3]["ip_is_private"], true);
+        assert_eq!(b_rules[5]["domain"], json!(["vpn.buster.gripe", "buster.gripe"]));
+        assert_eq!(b_rules[6]["ip_is_private"], true);
+        let b_split_idx = b_rules
+            .iter()
+            .position(|r| r.get("process_path_regex").is_some())
+            .expect("bypass split process_path_regex rule");
         assert_eq!(
-            b_rules[4]["process_path_regex"],
+            b_rules[b_split_idx]["process_path_regex"],
             json!([
                 r"(?i)(?:^|[\\/])Discord\.exe$",
                 r"(?i)(?:^|[\\/])steam\.exe$"
             ])
         );
-        assert_eq!(b_rules[4]["outbound"], "direct");
-        assert!(b_rules[4].get("inbound").is_none());
+        assert_eq!(b_rules[b_split_idx]["outbound"], "direct");
+        assert!(b_rules[b_split_idx].get("inbound").is_none());
         assert_eq!(
-            b_rules[5]["process_name"],
+            b_rules[b_split_idx + 1]["process_name"],
             json!(["Discord.exe", "discord.exe", "DISCORD.EXE", "steam.exe", "Steam.exe", "STEAM.EXE"])
         );
-        assert_eq!(b_rules[5]["outbound"], "direct");
-        assert!(b_rules[5].get("inbound").is_none());
+        assert_eq!(b_rules[b_split_idx + 1]["outbound"], "direct");
+        assert!(b_rules[b_split_idx + 1].get("inbound").is_none());
 
         let geosite_idx = b_rules
             .iter()
             .position(|r| r.get("rule_set").is_some())
             .expect("geosite-ru rule");
-        assert!(5 < geosite_idx, "Bypass split rules must precede geosite-ru");
+        assert!(b_split_idx + 1 < geosite_idx, "Bypass split rules must precede geosite-ru");
 
         // Case B: ProxySelected with lowercase "discord.exe" must match Windows "Discord.exe" case-insensitively
         let mut proxy_params = SingboxBuildParams::new(&parsed, RoutingMode::TunAndSystemProxy);
@@ -1264,32 +1376,38 @@ mod tests {
 
         assert_eq!(pv["route"]["final"], "direct");
         assert_eq!(pv["dns"]["final"], "local");
-        assert_eq!(
-            pv["dns"]["rules"][0]["process_path_regex"],
-            json!([r"(?i)(?:^|[\\/])discord\.exe$"])
-        );
+        assert_eq!(pv["dns"]["rules"][0]["domain"], json!(IP_AND_LEAK_CHECK_DOMAINS));
         assert_eq!(pv["dns"]["rules"][0]["server"], "remote");
         assert_eq!(
-            pv["dns"]["rules"][1]["process_name"],
-            json!(["discord.exe", "Discord.exe", "DISCORD.EXE"])
-        );
-        assert_eq!(pv["dns"]["rules"][1]["server"], "remote");
-
-        assert_eq!(
-            p_rules[4]["process_path_regex"],
+            pv["dns"]["rules"][1]["process_path_regex"],
             json!([r"(?i)(?:^|[\\/])discord\.exe$"])
         );
-        assert_eq!(p_rules[4]["outbound"], "proxy");
-        assert!(p_rules[4].get("inbound").is_none());
+        assert_eq!(pv["dns"]["rules"][1]["server"], "remote");
         assert_eq!(
-            p_rules[5]["process_name"],
+            pv["dns"]["rules"][2]["process_name"],
             json!(["discord.exe", "Discord.exe", "DISCORD.EXE"])
         );
-        assert_eq!(p_rules[5]["outbound"], "proxy");
-        assert!(p_rules[5].get("inbound").is_none());
+        assert_eq!(pv["dns"]["rules"][2]["server"], "remote");
+
+        let p_split_idx = p_rules
+            .iter()
+            .position(|r| r.get("process_path_regex").is_some())
+            .expect("proxy split process_path_regex rule");
+        assert_eq!(
+            p_rules[p_split_idx]["process_path_regex"],
+            json!([r"(?i)(?:^|[\\/])discord\.exe$"])
+        );
+        assert_eq!(p_rules[p_split_idx]["outbound"], "proxy");
+        assert!(p_rules[p_split_idx].get("inbound").is_none());
+        assert_eq!(
+            p_rules[p_split_idx + 1]["process_name"],
+            json!(["discord.exe", "Discord.exe", "DISCORD.EXE"])
+        );
+        assert_eq!(p_rules[p_split_idx + 1]["outbound"], "proxy");
+        assert!(p_rules[p_split_idx + 1].get("inbound").is_none());
 
         // Verify the emitted regex matches actual Windows mixed-case path & filename
-        let re = regex::Regex::new(p_rules[4]["process_path_regex"][0].as_str().unwrap())
+        let re = regex::Regex::new(p_rules[p_split_idx]["process_path_regex"][0].as_str().unwrap())
             .expect("valid regex");
         assert!(re.is_match(r"C:\Users\reinqq\AppData\Local\Discord\app-1.0.9270\Discord.exe"));
         assert!(re.is_match("Discord.exe"));
@@ -1300,10 +1418,10 @@ mod tests {
             .iter()
             .position(|r| r.get("rule_set").is_some())
             .expect("geosite-ru rule");
-        assert!(5 < p_geosite_idx, "ProxySelected split rules must precede geosite-ru");
+        assert!(p_split_idx + 1 < p_geosite_idx, "ProxySelected split rules must precede geosite-ru");
 
         // Validate both configs against real sing-box.exe if bundled
-        let cores_dir = std::path::Path::new(r"C:\BUSTERVPN\antivpnv2\crates\buster-app\cores");
+        let cores_dir = std::path::Path::new(r"C:\BUSTERVPN\antivpnv2\cores");
         let singbox_exe = cores_dir.join("sing-box.exe");
         if singbox_exe.is_file() {
             let temp_dir = std::env::temp_dir();
@@ -1343,6 +1461,136 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_dns_always_uses_reliable_default_ignoring_profile_overrides() {
+        let parsed = parse_share_link(
+            "hysteria2://secret@203.0.113.10:443/?sni=example.com#Test",
+        )
+        .expect("parse share link");
+
+        let mut params = SingboxBuildParams::new(&parsed, RoutingMode::TunAndSystemProxy);
+        params.dns_servers = Some(vec!["94.140.14.14".to_string(), "1.1.1.3".to_string()]);
+        let cfg = build_singbox_config(&params).expect("build cfg");
+        let v: Value = serde_json::from_str(&cfg).expect("parse cfg");
+
+        assert_eq!(v["dns"]["servers"][0]["tag"], "remote");
+        assert_eq!(v["dns"]["servers"][0]["server"], "1.1.1.1");
+        assert_eq!(v["dns"]["servers"][0]["detour"], "proxy");
+        assert_eq!(v["dns"]["servers"][1]["tag"], "local");
+        assert_eq!(v["dns"]["servers"][1]["server"], "77.88.8.8");
+    }
+
+    #[test]
+    fn test_ip_and_leak_check_domains_always_route_via_proxy_all_modes() {
+        let parsed = parse_share_link(
+            "hysteria2://secret@203.0.113.10:443/?sni=example.com#TestNode",
+        )
+        .expect("parse share link");
+
+        let cases = [
+            ("AllTraffic", false, None),
+            ("AllExceptRu", true, None),
+            (
+                "OnlySelectedApps",
+                true,
+                Some(SplitTunnelingConfig {
+                    enabled: true,
+                    mode: SplitTunnelMode::ProxySelected,
+                    apps: vec!["discord.exe".to_string()],
+                    bypass_apps: vec![],
+                    proxy_apps: vec![],
+                }),
+            ),
+        ];
+
+        for (label, bypass_ru, split) in cases {
+            let mut params = SingboxBuildParams::new(&parsed, RoutingMode::TunAndSystemProxy);
+            params.bypass_ru = bypass_ru;
+            params.split_tunneling = split;
+
+            let cfg = build_singbox_config(&params).expect("build singbox config");
+            let v: Value = serde_json::from_str(&cfg).expect("parse singbox JSON");
+            let rules = v["route"]["rules"].as_array().expect("route rules");
+            let dns_rules = v["dns"]["rules"].as_array().expect("dns rules");
+
+            // 1. IP & leak-check domains must be resolved via remote tunnel DNS at top priority
+            assert_eq!(dns_rules[0]["server"], "remote", "{label}: dns rule 0 must use remote");
+            let dns_domains = dns_rules[0]["domain"].as_array().expect("dns domain list");
+            assert!(dns_domains.iter().any(|d| d == "ipwho.is"), "{label}: ipwho.is missing from dns");
+            assert!(dns_domains.iter().any(|d| d == "ip-api.com"), "{label}: ip-api.com missing from dns");
+
+            // 2. IP & leak-check domains must route via "proxy" BEFORE any process_name or geo rules
+            let ip_rule_idx = rules
+                .iter()
+                .position(|r| {
+                    r.get("outbound") == Some(&json!("proxy"))
+                        && r.get("domain")
+                            .and_then(|d| d.as_array())
+                            .is_some_and(|arr| {
+                                arr.iter().any(|x| x == "ipwho.is")
+                                    && arr.iter().any(|x| x == "ip-api.com")
+                            })
+                })
+                .unwrap_or_else(|| panic!("{label}: missing proxy rule for ipwho.is/ip-api.com"));
+
+            let client_direct_idx = rules
+                .iter()
+                .position(|r| {
+                    r.get("outbound") == Some(&json!("direct"))
+                        && r.get("process_name")
+                            .and_then(|p| p.as_array())
+                            .is_some_and(|arr| {
+                                arr.iter().any(|x| x == "buster-app.exe")
+                                    && arr.iter().any(|x| x == "BusterVPN.exe")
+                            })
+                })
+                .unwrap_or_else(|| panic!("{label}: missing scoped client direct rule"));
+
+            assert!(
+                ip_rule_idx < client_direct_idx,
+                "{label}: IP lookup proxy rule must precede client process_name rule"
+            );
+
+            // 3. Client direct bypass must be narrowly scoped to BusterVPN control domains (never blanket)
+            let client_rule = &rules[client_direct_idx];
+            assert_eq!(
+                client_rule["domain"],
+                json!(BUSTER_CONTROL_DOMAINS),
+                "{label}: buster-app.exe/BusterVPN.exe direct rule must be scoped to update/sub hosts only"
+            );
+
+            // 4. Engine loop-prevention must NOT contain buster-app.exe or BusterVPN.exe
+            let blanket_client_bypass = rules.iter().any(|r| {
+                r.get("outbound") == Some(&json!("direct"))
+                    && r.get("domain").is_none()
+                    && r.get("process_name")
+                        .and_then(|p| p.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter().any(|x| {
+                                x.as_str().is_some_and(|s| {
+                                    s.eq_ignore_ascii_case("buster-app.exe")
+                                        || s.eq_ignore_ascii_case("BusterVPN.exe")
+                                })
+                            })
+                        })
+            });
+            assert!(
+                !blanket_client_bypass,
+                "{label}: must never emit blanket direct bypass for buster-app.exe or BusterVPN.exe"
+            );
+
+            // 5. UDP STUN rule must also route to proxy in all modes
+            assert!(
+                rules.iter().any(|r| {
+                    r.get("network") == Some(&json!("udp"))
+                        && r.get("port") == Some(&json!([3478, 19302]))
+                        && r.get("outbound") == Some(&json!("proxy"))
+                }),
+                "{label}: STUN UDP must route via proxy"
+            );
         }
     }
 }

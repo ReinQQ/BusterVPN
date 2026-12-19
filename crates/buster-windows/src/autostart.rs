@@ -90,15 +90,6 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
-/// Configures autostart according to the provided boolean preference.
-pub fn configure_autostart(enabled: bool) -> Result<(), WindowsError> {
-    if enabled {
-        enable_autostart(None)
-    } else {
-        disable_autostart()
-    }
-}
-
 /// Deletes any lingering HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BusterVPN entry.
 pub fn clean_registry_autostart() {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);

@@ -194,22 +194,26 @@ impl FirewallKillSwitch {
             None,
         )?;
 
-        // 3. Target VPN Server IP(s) allow
+        // 3. Target VPN Server IP(s) allow (fail closed if server IP could not be resolved so
+        //    core/sidecar rules are NEVER created with unscoped RemoteAddresses)
         let valid_ips = sanitize_server_ips(server_ips);
-        if !valid_ips.is_empty() {
-            let ips_joined = valid_ips.join(",");
-            self.add_rule(
-                rules,
-                KS_RULE_ALLOW_SERVER,
-                NET_FW_ACTION_ALLOW,
-                NET_FW_IP_PROTOCOL_ANY.0,
-                None,
-                None,
-                None,
-                None,
-                Some(&ips_joined),
-            )?;
-        }
+        let core_remote_addrs = format_core_remote_addresses(&valid_ips).ok_or_else(|| {
+            WindowsError::Firewall(
+                "Kill Switch requires at least one resolved non-loopback VPN server IP".to_string(),
+            )
+        })?;
+        let ips_joined = valid_ips.join(",");
+        self.add_rule(
+            rules,
+            KS_RULE_ALLOW_SERVER,
+            NET_FW_ACTION_ALLOW,
+            NET_FW_IP_PROTOCOL_ANY.0,
+            None,
+            None,
+            None,
+            None,
+            Some(&ips_joined),
+        )?;
 
         // 4. Outbound traffic originating from BusterVPN_TUN local subnet (IPv4 + IPv6)
         self.add_rule(
@@ -224,7 +228,8 @@ impl FirewallKillSwitch {
             None,
         )?;
 
-        // 5. Core executable allow (sing-box.exe)
+        // 5. Core executable allow (sing-box.exe), strictly scoped to VPN server IP(s) + loopback
+        //    so direct/ISP traffic cannot leak outside the tunnel when Kill Switch is active.
         if let Some(exe) = core_executable {
             let exe_str = exe.to_string_lossy();
             self.add_rule(
@@ -236,11 +241,11 @@ impl FirewallKillSwitch {
                 None,
                 None,
                 None,
-                None,
+                Some(&core_remote_addrs),
             )?;
         }
 
-        // 6. Sidecar executable allow (xray.exe)
+        // 6. Sidecar executable allow (xray.exe), strictly scoped to VPN server IP(s) + loopback.
         if let Some(sidecar) = sidecar_executable {
             let sidecar_str = sidecar.to_string_lossy();
             self.add_rule(
@@ -252,7 +257,7 @@ impl FirewallKillSwitch {
                 None,
                 None,
                 None,
-                None,
+                Some(&core_remote_addrs),
             )?;
         }
 
@@ -446,20 +451,7 @@ impl FirewallKillSwitch {
     }
 
     fn has_any_leftover_rules(&self) -> bool {
-        let Ok(_com) = ComGuard::new() else {
-            return false;
-        };
-        unsafe {
-            let Ok(policy) = CoCreateInstance::<_, INetFwPolicy2>(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) else {
-                return false;
-            };
-            let Ok(rules) = policy.Rules() else {
-                return false;
-            };
-            KS_ALL_RULE_NAMES
-                .iter()
-                .any(|name| rules.Item(&BSTR::from(*name)).is_ok())
-        }
+        !list_present_kill_switch_rules().is_empty()
     }
 
     fn cleanup_rules_internal(&self, rules: &INetFwRules) {
@@ -571,6 +563,19 @@ pub fn sanitize_server_ips(server_ips: &[String]) -> Vec<String> {
         }
     }
     valid
+}
+
+/// Builds the scoped `RemoteAddresses` string for `KS_RULE_CORE` (`sing-box.exe`) and
+/// `KS_RULE_SIDECAR` (`xray.exe`): strictly the resolved VPN server IP(s) plus IPv4 loopback
+/// (required for sing-box <-> xray SOCKS5 sidecar handoff), preventing any direct ISP leaks.
+pub fn format_core_remote_addresses(sanitized_server_ips: &[String]) -> Option<String> {
+    if sanitized_server_ips.is_empty() {
+        return None;
+    }
+    let mut addrs = Vec::with_capacity(sanitized_server_ips.len() + 1);
+    addrs.extend(sanitized_server_ips.iter().cloned());
+    addrs.push("127.0.0.0/255.0.0.0".to_string());
+    Some(addrs.join(","))
 }
 
 fn query_scm_service_state(service_name: &str) -> String {
@@ -709,6 +714,30 @@ impl Drop for ComGuard {
     }
 }
 
+/// Returns any `BusterVPN_KS_*` Windows Firewall rules currently present.
+pub fn list_present_kill_switch_rules() -> Vec<String> {
+    let Ok(_com) = ComGuard::new() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    // SAFETY: ComGuard initializes COM on this thread before creating NetFwPolicy2 and
+    // inspecting read-only rule existence; all COM interfaces drop before ComGuard drops.
+    unsafe {
+        let Ok(policy) = CoCreateInstance::<_, INetFwPolicy2>(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) else {
+            return found;
+        };
+        let Ok(rules) = policy.Rules() else {
+            return found;
+        };
+        for &name in KS_ALL_RULE_NAMES {
+            if rules.Item(&BSTR::from(name)).is_ok() {
+                found.push(name.to_string());
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,6 +793,11 @@ mod tests {
             sanitize_server_ips(&input),
             vec!["1.1.1.1".to_string(), "2001:db8::1".to_string()]
         );
+        assert_eq!(
+            format_core_remote_addresses(&["203.0.113.10".to_string()]),
+            Some("203.0.113.10,127.0.0.0/255.0.0.0".to_string())
+        );
+        assert_eq!(format_core_remote_addresses(&[]), None);
     }
 
     #[test]

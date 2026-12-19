@@ -74,6 +74,8 @@ const EXCLUDED_PROCESSES: &[&str] = &[
     "msedgewebview2.exe",
     "werfault.exe",
     "buster-app.exe",
+    "bustervpn.exe",
+    "bustervpn.winui.exe",
     "buster-service.exe",
     "busterctl.exe",
     "sing-box.exe",
@@ -185,6 +187,54 @@ pub fn list_running_processes() -> Result<Vec<RunningProcessInfo>, WindowsError>
     Ok(list)
 }
 
+/// Finds which process image names in `targets` (case-insensitive) are currently running.
+pub fn find_running_processes_by_names(targets: &[&str]) -> Result<Vec<String>, WindowsError> {
+    let target_lowers: Vec<String> = targets.iter().map(|t| t.trim().to_ascii_lowercase()).collect();
+    if target_lowers.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // SAFETY: CreateToolhelp32Snapshot takes numeric flags and returns a handle wrapped in OwnedHandle.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?;
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(WindowsError::Win32(windows::core::Error::from_win32()));
+    }
+    let _snapshot_guard = OwnedHandle(snapshot);
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+
+    let mut found: Vec<String> = Vec::new();
+    // SAFETY: `entry.dwSize` is initialized and `snapshot` is a valid ToolHelp32 handle.
+    if unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok() {
+        loop {
+            let nul_pos = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul_pos])
+                .trim()
+                .to_string();
+            let lower = exe_name.to_ascii_lowercase();
+            if target_lowers.iter().any(|t| t == &lower)
+                && !found.iter().any(|f| f.eq_ignore_ascii_case(&exe_name))
+            {
+                found.push(exe_name);
+            }
+            // SAFETY: `snapshot` and `entry` remain valid for the duration of the loop.
+            if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+
+    found.sort_by_key(|a| a.to_ascii_lowercase());
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +248,8 @@ mod tests {
             assert_ne!(lower, "svchost.exe");
             assert_ne!(lower, "csrss.exe");
             assert_ne!(lower, "buster-app.exe");
+            assert_ne!(lower, "bustervpn.exe");
+            assert_ne!(lower, "bustervpn.winui.exe");
             assert_ne!(lower, "sing-box.exe");
         }
         for pair in procs.windows(2) {

@@ -201,7 +201,7 @@ async fn cmd_connect(profile_target: Option<&str>) -> Result<()> {
     let runtime_dir = dirs_app_data().join("runtime");
     let extra_search_dirs = vec![
         PathBuf::from(r"C:\Program Files\BusterVPN\cores"),
-        PathBuf::from(r"C:\BUSTERVPN\antivpnv2\crates\buster-app\cores"),
+        PathBuf::from(r"C:\BUSTERVPN\antivpnv2\cores"),
         PathBuf::from(r"C:\ProgramData\BusterVPN\runtime"),
     ];
     buster_windows::sync_runtime_assets(&runtime_dir, &extra_search_dirs)
@@ -244,6 +244,7 @@ async fn cmd_connect(profile_target: Option<&str>) -> Result<()> {
         ]);
     }
 
+    let http_port = params.http_port;
     let config_content = build_singbox_config(&params)
         .context("Failed to build Sing-box configuration")?;
 
@@ -262,6 +263,7 @@ async fn cmd_connect(profile_target: Option<&str>) -> Result<()> {
         dns_servers: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
         kill_switch: true,
         tun_enabled: true,
+        http_port: Some(http_port),
         cores_dir: found_cores.map(|p| p.to_string_lossy().to_string()),
         sidecar_config,
         sidecar_filename,
@@ -300,8 +302,20 @@ fn cmd_service(action: &str) -> Result<()> {
             WindowsServiceManager::stop_service()?;
             println!("Stop signal sent to BusterVPNService.");
         }
+        "restart" => {
+            println!("Restarting BusterVPNService...");
+            let _ = WindowsServiceManager::stop_service();
+            for _ in 0..20 {
+                if WindowsServiceManager::query_status() == buster_windows::ipc::WindowsServiceState::Stopped {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            WindowsServiceManager::start_service()?;
+            println!("BusterVPNService restarted successfully.");
+        }
         other => {
-            println!("Unknown service action: '{}'. Valid actions: install, uninstall, start, stop, status", other);
+            println!("Unknown service action: '{}'. Valid actions: install, uninstall, start, stop, restart, status", other);
         }
     }
     Ok(())
@@ -322,9 +336,14 @@ fn find_service_executable() -> Result<PathBuf> {
         return Ok(default_inst);
     }
 
-    let default_inst2 = PathBuf::from(r"C:\BUSTERVPN\buster-service.exe");
+    let default_inst2 = PathBuf::from(r"C:\BUSTERVPN\antivpnv2\target\release\buster-service.exe");
     if default_inst2.is_file() {
         return Ok(default_inst2);
+    }
+
+    let default_inst3 = PathBuf::from(r"C:\BUSTERVPN\buster-service.exe");
+    if default_inst3.is_file() {
+        return Ok(default_inst3);
     }
 
     bail!("Could not locate buster-service.exe. Please ensure buster-service.exe is next to busterctl.exe or installed in Program Files.")

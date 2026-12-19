@@ -1,23 +1,19 @@
-# Rust / Tauri
+# Rust build artifacts
 /target/
 **/target/
 
-# Frontend / Node.js
+# Legacy Node artifacts
 node_modules/
 dist/
 .vite/
 
-# Бинарники ядер (лучше хранить в GitHub Releases, а не в коде)
+# Core runtime binaries (distributed via Releases / local cores/)
 cores/*.exe
 cores/*.dll
 cores/*.dat
 cores/*.srs
-crates/buster-app/cores/*.exe
-crates/buster-app/cores/*.dll
-crates/buster-app/cores/*.dat
-crates/buster-app/cores/*.srs
 
-# Системные и IDE файлы
+# OS and IDE files
 .DS_Store
 Thumbs.db
 .vscode/
@@ -25,3 +21,51 @@ Thumbs.db
 
 # Graphify knowledge graph
 graphify-out/
+
+# WinUI 3 C++ build outputs and restored NuGet packages
+winui-cpp/.vs/
+winui-cpp/x64/
+winui-cpp/ARM64/
+winui-cpp/BusterVPN.WinUI/
+winui-cpp/*/obj/
+winui-cpp/packages/
+winui-cpp/build/
+winui-cpp/Generated Files/
+winui-cpp/nuget.exe
+winui-cpp/*.user
+winui-cpp/tests/*.exe
+winui-cpp/tests/*.obj
+winui-cpp/tests/*.pdb
+winui-cpp/Debug/
+winui-cpp/Release/
+winui-cpp/AppPackages/
+winui-cpp/BundleArtifacts/
+winui-cpp/ipch/
+winui-cpp/*.VC.db
+winui-cpp/*.VC.opendb
+winui-cpp/*.suo
+winui-cpp/*.ilk
+winui-cpp/*.pdb
+
+# Nested core binaries safety net (keep cores/README.md tracked)
+**/cores/*.exe
+**/cores/*.dll
+**/cores/*.dat
+**/cores/*.srs
+
+# Release bundles outside target/
+BusterVPN-*.zip
+BusterVPN_*_x64-setup.exe
+
+# Tooling caches
+.shrink/
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+
+# Local secrets & environment files
+.env
+.env.*
+!.env.example

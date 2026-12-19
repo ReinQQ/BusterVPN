@@ -28,7 +28,8 @@ const LEGACY_RUNTIME_FILES: [&str; 4] = [
 const MAX_STDERR_LINES: usize = 50;
 
 /// Synchronizes core executables and routing databases into `runtime_dir`,
-/// checking `exe_dir/cores` first and then `extra_search_dirs`, and purges legacy files.
+/// checking `exe_dir/cores`, discovered root `cores/` folders, and `extra_search_dirs`,
+/// while purging legacy files (never deleting `xray.exe`).
 pub fn sync_runtime_assets(
     runtime_dir: &Path,
     extra_search_dirs: &[PathBuf],
@@ -36,16 +37,33 @@ pub fn sync_runtime_assets(
     std::fs::create_dir_all(runtime_dir)?;
 
     let mut search_dirs = Vec::new();
-    if let Some(exe_cores) = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("cores")))
-    {
-        search_dirs.push(exe_cores);
-    }
-    for dir in extra_search_dirs {
-        if !search_dirs.iter().any(|existing| existing == dir) {
-            search_dirs.push(dir.clone());
+    let mut push_unique = |dir: PathBuf| {
+        if !search_dirs.iter().any(|existing: &PathBuf| existing == &dir) {
+            search_dirs.push(dir);
         }
+    };
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            push_unique(exe_dir.join("cores"));
+            for ancestor in exe_dir.ancestors().take(4) {
+                let candidate = ancestor.join("cores");
+                if candidate.is_dir() {
+                    push_unique(candidate);
+                }
+            }
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let candidate = cwd.join("cores");
+        if candidate.is_dir() {
+            push_unique(candidate);
+        }
+    }
+
+    for dir in extra_search_dirs {
+        push_unique(dir.clone());
     }
 
     for asset in RUNTIME_ASSETS {
@@ -297,6 +315,8 @@ pub fn is_pid_running(pid: u32) -> bool {
     };
     use windows::Win32::Foundation::CloseHandle;
 
+    // SAFETY: OpenProcess only takes a numeric PID and returns a process handle that
+    // we validate and immediately close after querying its exit code.
     unsafe {
         let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             Ok(h) => h,
@@ -329,5 +349,35 @@ mod tests {
             }
             other => panic!("Unexpected error: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_sync_runtime_assets_copies_all_five_and_purges_only_legacy() {
+        let base = std::env::temp_dir().join(format!("buster_sync_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src_cores");
+        let runtime_dir = base.join("runtime");
+        std::fs::create_dir_all(&src_dir).expect("create src_dir");
+        std::fs::create_dir_all(&runtime_dir).expect("create runtime_dir");
+
+        for asset in RUNTIME_ASSETS {
+            std::fs::write(src_dir.join(asset), format!("payload:{}", asset)).expect("write asset");
+        }
+        for legacy in LEGACY_RUNTIME_FILES {
+            std::fs::write(runtime_dir.join(legacy), b"legacy").expect("write legacy");
+        }
+
+        sync_runtime_assets(&runtime_dir, std::slice::from_ref(&src_dir)).expect("sync assets");
+
+        for asset in RUNTIME_ASSETS {
+            let synced = runtime_dir.join(asset);
+            assert!(synced.is_file(), "expected '{}' to be synced", asset);
+        }
+        assert!(runtime_dir.join("xray.exe").is_file(), "xray.exe must never be deleted");
+        for legacy in LEGACY_RUNTIME_FILES {
+            assert!(!runtime_dir.join(legacy).exists(), "legacy '{}' should be purged", legacy);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

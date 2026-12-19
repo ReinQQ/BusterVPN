@@ -5,8 +5,8 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::windows::named_pipe::{ServerOptions, NamedPipeServer};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::{Mutex, Notify};
 use tracing::{error, info, warn};
 
@@ -19,8 +19,10 @@ use buster_windows::{
     TunBypassRoute,
 };
 use buster_windows::ipc::{
-    ConnectTunnelParams, IpcRequest, IpcResponse, ServiceConfig, ServiceStatusReport,
-    PIPE_NAME, SERVICE_NAME,
+    classify_pipe_create_error, create_ipc_pipe_server, is_pipe_server_reachable,
+    read_bounded_line, BoundedReadError, ConnectTunnelParams, IpcRequest, IpcResponse,
+    PipeCreateErrorAction, ServiceConfig, ServiceStatusReport, MAX_IPC_RECORD_BYTES,
+    MAX_PIPE_ACCESS_DENIED_RETRIES, PIPE_NAME, SERVICE_NAME,
 };
 
 #[derive(Default)]
@@ -34,6 +36,7 @@ struct ServiceState {
     recent_logs: Vec<LogLine>,
     tun_enabled: bool,
     kill_switch_enabled: bool,
+    http_port: Option<u16>,
     auto_connect_on_boot: bool,
     last_connect_params: Option<ConnectTunnelParams>,
 }
@@ -147,6 +150,7 @@ impl ServiceContext {
                 st.connected_at = Some(Utc::now());
                 st.tun_enabled = params.tun_enabled;
                 st.kill_switch_enabled = params.kill_switch;
+                st.http_port = params.http_port;
                 st.core_process = Some(core);
                 st.sidecar_process = sidecar;
 
@@ -219,7 +223,7 @@ impl ServiceContext {
             extra_search_dirs.push(exe_dir);
         }
         extra_search_dirs.push(PathBuf::from(r"C:\Program Files\BusterVPN\cores"));
-        extra_search_dirs.push(PathBuf::from(r"C:\BUSTERVPN\antivpnv2\crates\buster-app\cores"));
+        extra_search_dirs.push(PathBuf::from(r"C:\BUSTERVPN\antivpnv2\cores"));
         extra_search_dirs.push(PathBuf::from(r"C:\BUSTERVPN\cores"));
 
         sync_runtime_assets(&runtime_dir, &extra_search_dirs)
@@ -505,6 +509,7 @@ impl ServiceContext {
         st.active_profile = None;
         st.connected_at = None;
         st.tun_enabled = false;
+        st.http_port = None;
         if disable_kill_switch {
             st.kill_switch_enabled = false;
         }
@@ -541,6 +546,7 @@ impl ServiceContext {
                     tun_enabled: st.tun_enabled,
                     kill_switch: st.kill_switch_enabled,
                     auto_connect_on_boot: st.auto_connect_on_boot,
+                    http_port: st.http_port,
                 };
                 IpcResponse {
                     id: req.id,
@@ -658,23 +664,63 @@ async fn run_ipc_server(ctx: ServiceContext) -> Result<()> {
     info!("Starting IPC server on named pipe {}", PIPE_NAME);
 
     let mut first = true;
+    let mut consecutive_access_denied: u32 = 0;
+
     loop {
-        let server = match ServerOptions::new()
-            .first_pipe_instance(first)
-            .create(PIPE_NAME)
-        {
+        let server = match create_ipc_pipe_server(PIPE_NAME, first) {
             Ok(s) => {
                 first = false;
+                consecutive_access_denied = 0;
                 s
             }
             Err(e) => {
-                error!("Failed to create named pipe {}: {}", PIPE_NAME, e);
-                tokio::select! {
-                    _ = ctx.stop_notify.notified() => {
-                        info!("IPC server stopping on service shutdown");
-                        break;
+                let another_instance = is_pipe_server_reachable().await;
+                match classify_pipe_create_error(
+                    &e,
+                    consecutive_access_denied,
+                    MAX_PIPE_ACCESS_DENIED_RETRIES,
+                    another_instance,
+                ) {
+                    PipeCreateErrorAction::FatalAccessDenied {
+                        another_instance_running,
+                    } => {
+                        let detail = if another_instance_running {
+                            format!(
+                                "Another BusterVPNService instance is already holding {} — stop it with 'sc.exe stop BusterVPNService' first, or run as Administrator if permission was denied ({})",
+                                PIPE_NAME, e
+                            )
+                        } else {
+                            format!(
+                                "Access denied creating named pipe {} — another BusterVPNService instance may hold it ('sc.exe stop BusterVPNService'), or run as Administrator ({})",
+                                PIPE_NAME, e
+                            )
+                        };
+                        error!("{}", detail);
+                        bail!("{}", detail);
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                    PipeCreateErrorAction::Retry { delay } => {
+                        if e.raw_os_error() == Some(5)
+                            || e.kind() == std::io::ErrorKind::PermissionDenied
+                        {
+                            consecutive_access_denied += 1;
+                            warn!(
+                                "Failed to create named pipe {} (attempt {}/{}): {}",
+                                PIPE_NAME,
+                                consecutive_access_denied,
+                                MAX_PIPE_ACCESS_DENIED_RETRIES,
+                                e
+                            );
+                        } else {
+                            error!("Failed to create named pipe {}: {}", PIPE_NAME, e);
+                        }
+                        tokio::select! {
+                            _ = ctx.stop_notify.notified() => {
+                                info!("IPC server stopping on service shutdown");
+                                break;
+                            }
+                            _ = tokio::time::sleep(delay) => continue,
+                        }
+                    }
                 }
             }
         };
@@ -706,12 +752,32 @@ async fn run_ipc_server(ctx: ServiceContext) -> Result<()> {
 async fn handle_client_connection(server: NamedPipeServer, ctx: ServiceContext) {
     let (reader, mut writer) = tokio::io::split(server);
     let mut buf_reader = BufReader::new(reader);
-    let mut line = String::new();
 
-    while let Ok(n) = buf_reader.read_line(&mut line).await {
-        if n == 0 {
-            break;
-        }
+    loop {
+        let read_res = tokio::time::timeout(
+            Duration::from_secs(30),
+            read_bounded_line(&mut buf_reader, MAX_IPC_RECORD_BYTES),
+        )
+        .await;
+
+        let line = match read_res {
+            Ok(Ok(Some(l))) => l,
+            Ok(Ok(None)) => break,
+            Ok(Err(BoundedReadError::Oversized { limit })) => {
+                let err_resp = IpcResponse {
+                    id: 0,
+                    result: None,
+                    error: Some(format!("IPC request exceeds maximum size of {} bytes", limit)),
+                };
+                if let Ok(mut resp_str) = serde_json::to_string(&err_resp) {
+                    resp_str.push('\n');
+                    let _ = writer.write_all(resp_str.as_bytes()).await;
+                    let _ = writer.flush().await;
+                }
+                break;
+            }
+            Ok(Err(_)) | Err(_) => break,
+        };
 
         let trimmed = line.trim();
         if !trimmed.is_empty() {
@@ -734,7 +800,6 @@ async fn handle_client_connection(server: NamedPipeServer, ctx: ServiceContext) 
                 let _ = writer.flush().await;
             }
         }
-        line.clear();
     }
 }
 
@@ -747,6 +812,15 @@ fn program_data_path() -> PathBuf {
 }
 
 async fn async_main(stop_notify: Arc<Notify>, is_console: bool) -> Result<()> {
+    if is_pipe_server_reachable().await {
+        let msg = format!(
+            "Another BusterVPNService instance is already holding {} — stop it with 'sc.exe stop BusterVPNService' first, or run as Administrator if permission was denied",
+            PIPE_NAME
+        );
+        error!("{}", msg);
+        bail!("{}", msg);
+    }
+
     if is_console {
         let stop_clone = stop_notify.clone();
         tokio::spawn(async move {
@@ -765,25 +839,35 @@ async fn async_main(stop_notify: Arc<Notify>, is_console: bool) -> Result<()> {
     ctx.startup_recovery().await;
 
     let ipc_ctx = ctx.clone();
-    let ipc_handle = tokio::spawn(async move {
-        if let Err(e) = run_ipc_server(ipc_ctx).await {
-            error!("IPC server error: {}", e);
+    let mut ipc_handle = tokio::spawn(async move { run_ipc_server(ipc_ctx).await });
+
+    let ipc_result = tokio::select! {
+        biased;
+        _ = stop_notify.notified() => {
+            info!("Service stop signal received, shutting down active sessions...");
+            Ok(())
         }
-    });
+        join_res = &mut ipc_handle => {
+            match join_res {
+                Ok(inner) => inner,
+                Err(e) => Err(anyhow::anyhow!("IPC server task panicked: {}", e)),
+            }
+        }
+    };
 
-    stop_notify.notified().await;
-    info!("Service stop signal received, shutting down active sessions...");
-    ctx.do_disconnect().await;
-    let _ = tokio::time::timeout(Duration::from_secs(3), ipc_handle).await;
+    if ipc_result.is_ok() {
+        ctx.do_disconnect().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), ipc_handle).await;
+    }
 
-    Ok(())
+    ipc_result
 }
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let is_console = args.iter().any(|a| a == "--console");
 
-    let _guard = if is_console {
+    let guard = if is_console {
         let (non_blocking, guard) = tracing_appender::non_blocking(std::io::stdout());
         tracing_subscriber::fmt()
             .with_env_filter("info")
@@ -812,10 +896,9 @@ fn main() -> Result<()> {
             .context("Failed to build Tokio multi-threaded runtime for console mode")?;
         let stop_notify = Arc::new(Notify::new());
 
-        rt.block_on(async {
-            let _ = async_main(stop_notify, true).await;
-        });
-        return Ok(());
+        let res = rt.block_on(async_main(stop_notify, true));
+        drop(guard);
+        return res;
     }
 
     // Attempt to run as Windows Service via service_dispatcher
@@ -828,11 +911,12 @@ fn main() -> Result<()> {
             .build()
             .context("Failed to build Tokio multi-threaded runtime for fallback mode")?;
         let stop_notify = Arc::new(Notify::new());
-        rt.block_on(async {
-            let _ = async_main(stop_notify, true).await;
-        });
+        let res = rt.block_on(async_main(stop_notify, true));
+        drop(guard);
+        return res;
     }
 
+    drop(guard);
     Ok(())
 }
 
@@ -898,15 +982,18 @@ fn my_service_main(_arguments: Vec<OsString>) {
         }
     };
 
-    rt.block_on(async {
-        let _ = async_main(stop_notify, false).await;
-    });
+    let svc_res = rt.block_on(async_main(stop_notify, false));
+    let exit_code = if svc_res.is_ok() {
+        ServiceExitCode::Win32(0)
+    } else {
+        ServiceExitCode::Win32(1)
+    };
 
     let _ = status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::Stopped,
         controls_accepted: ServiceControlAccept::empty(),
-        exit_code: ServiceExitCode::Win32(0),
+        exit_code,
         checkpoint: 0,
         wait_hint: Duration::default(),
         process_id: None,

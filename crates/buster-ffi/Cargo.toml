@@ -1,0 +1,18 @@
+[package]
+name = "buster-ffi"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+name = "buster_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+buster-core = { path = "../buster-core", features = ["client-services"] }
+buster-windows = { path = "../buster-windows" }
+tokio.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true

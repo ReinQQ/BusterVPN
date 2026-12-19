@@ -1,0 +1,251 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="packages\Microsoft.Windows.SDK.BuildTools.10.0.26100.1742\build\Microsoft.Windows.SDK.BuildTools.props" Condition="Exists('packages\Microsoft.Windows.SDK.BuildTools.10.0.26100.1742\build\Microsoft.Windows.SDK.BuildTools.props')" />
+  <Import Project="packages\Microsoft.Windows.CppWinRT.2.0.240405.15\build\native\Microsoft.Windows.CppWinRT.props" Condition="Exists('packages\Microsoft.Windows.CppWinRT.2.0.240405.15\build\native\Microsoft.Windows.CppWinRT.props')" />
+  <Import Project="packages\Microsoft.WindowsAppSDK.1.6.240923002\build\native\Microsoft.WindowsAppSDK.props" Condition="Exists('packages\Microsoft.WindowsAppSDK.1.6.240923002\build\native\Microsoft.WindowsAppSDK.props')" />
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <CppWinRTOptimized>true</CppWinRTOptimized>
+    <CppWinRTRootNamespaceAutoMerge>true</CppWinRTRootNamespaceAutoMerge>
+    <MinimalCoreWin>true</MinimalCoreWin>
+    <ProjectGuid>{D84B2A9E-5B7C-4D4B-9C1E-7A2D6F4B8E10}</ProjectGuid>
+    <ProjectName>BusterVPN.WinUI</ProjectName>
+    <TargetName>BusterVPN</TargetName>
+    <RootNamespace>BusterVPN</RootNamespace>
+    <ManagedAssembly>false</ManagedAssembly>
+    <XamlLanguage>CppWinRT</XamlLanguage>
+    <DefaultLanguageSourceExtension>.cpp</DefaultLanguageSourceExtension>
+    <OutputType>WinExe</OutputType>
+    <XamlCodeGenerationControlFlags>FullXamlMetadataProvider</XamlCodeGenerationControlFlags>
+    <EnableCoreMrtTooling>false</EnableCoreMrtTooling>
+    <EnablePriGenTooling>false</EnablePriGenTooling>
+    <WebView2UseWinRT>true</WebView2UseWinRT>
+    <WebView2LoaderPreference>None</WebView2LoaderPreference>
+    <DefaultLanguage>en-US</DefaultLanguage>
+    <MinimumVisualStudioVersion>16.0</MinimumVisualStudioVersion>
+    <AppContainerApplication>false</AppContainerApplication>
+    <AppxPackage>false</AppxPackage>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformMinVersion>10.0.17763.0</WindowsTargetPlatformMinVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <DesktopCompatible>true</DesktopCompatible>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <LinkIncremental>true</LinkIncremental>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='Release'" Label="Configuration">
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <LinkIncremental>false</LinkIncremental>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <GeneratedFilesDir>$(IntDir)Generated Files\</GeneratedFilesDir>
+    <XamlGeneratedOutputPath>$(GeneratedFilesDir)</XamlGeneratedOutputPath>
+    <OutputPath>$(OutDir)</OutputPath>
+  </PropertyGroup>
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PrecompiledHeader>Use</PrecompiledHeader>
+      <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+      <PrecompiledHeaderOutputFile>$(IntDir)pch.pch</PrecompiledHeaderOutputFile>
+      <WarningLevel>Level4</WarningLevel>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(GeneratedFilesDir);$(IntDir);$(ProjectDir)..\crates\buster-ffi\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <PreprocessorDefinitions>DISABLE_XAML_GENERATED_MAIN;BUSTER_USE_PCH;WIN32_LEAN_AND_MEAN;NOMINMAX;WINRT_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <AdditionalDependencies>buster_ffi.dll.lib;comctl32.lib;comdlg32.lib;psapi.lib;shell32.lib;user32.lib;gdi32.lib;dwmapi.lib;shcore.lib;ole32.lib;CoreMessaging.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories Condition="'$(Configuration)'=='Debug'">$(ProjectDir)..\target\debug;$(ProjectDir)..\target\release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories Condition="'$(Configuration)'=='Release'">$(ProjectDir)..\target\release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClInclude Include="pch.h" />
+    <ClInclude Include="AppIconHelper.h" />
+    <ClInclude Include="BackdropHelper.h" />
+    <ClInclude Include="FfiBridge.h" />
+    <ClInclude Include="Localization.h" />
+    <ClInclude Include="MotionHelper.h" />
+    <ClInclude Include="PipeClient.h" />
+    <ClInclude Include="PonyCompanion.h" />
+    <ClInclude Include="StartupLog.h" />
+    <ClInclude Include="SystemMetrics.h" />
+    <ClInclude Include="ThemeManager.h" />
+    <ClInclude Include="TrayAndHotkey.h" />
+    <ClInclude Include="WindowPositioner.h" />
+    <ClInclude Include="App.xaml.h">
+      <DependentUpon>App.xaml</DependentUpon>
+    </ClInclude>
+    <ClInclude Include="MainWindow.xaml.h">
+      <DependentUpon>MainWindow.xaml</DependentUpon>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <Midl Include="MainWindow.idl" />
+  </ItemGroup>
+  <ItemGroup>
+    <ApplicationDefinition Include="App.xaml" />
+    <Page Include="Themes.xaml" />
+    <Page Include="MainWindow.xaml" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="pch.cpp">
+      <PrecompiledHeader>Create</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="AppIconHelper.cpp" />
+    <ClCompile Include="BackdropHelper.cpp" />
+    <ClCompile Include="MotionHelper.cpp" />
+    <ClCompile Include="PonyCompanion.cpp" />
+    <ClCompile Include="ThemeManager.cpp" />
+    <ClCompile Include="WindowPositioner.cpp" />
+    <ClCompile Include="FfiBridge.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="Localization.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="PipeClient.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="StartupLog.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="SystemMetrics.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="TrayAndHotkey.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="App.xaml.cpp">
+      <DependentUpon>App.xaml</DependentUpon>
+    </ClCompile>
+    <ClCompile Include="MainWindow.xaml.cpp">
+      <DependentUpon>MainWindow.xaml</DependentUpon>
+    </ClCompile>
+    <ClCompile Include="$(GeneratedFilesDir)module.g.cpp" />
+    <ClCompile Include="$(GeneratedFilesDir)XamlMetaDataProvider.cpp" />
+    <ClCompile Include="$(GeneratedFilesDir)XamlTypeInfo.g.cpp" />
+    <ClCompile Include="$(GeneratedFilesDir)XamlTypeInfo.Impl.g.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="BusterVPN.rc" />
+    <Manifest Include="app.manifest" />
+    <None Include="packages.config" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+    <Import Project="packages\Microsoft.Windows.SDK.BuildTools.10.0.26100.1742\build\Microsoft.Windows.SDK.BuildTools.targets" Condition="Exists('packages\Microsoft.Windows.SDK.BuildTools.10.0.26100.1742\build\Microsoft.Windows.SDK.BuildTools.targets')" />
+    <Import Project="packages\Microsoft.Windows.CppWinRT.2.0.240405.15\build\native\Microsoft.Windows.CppWinRT.targets" Condition="Exists('packages\Microsoft.Windows.CppWinRT.2.0.240405.15\build\native\Microsoft.Windows.CppWinRT.targets')" />
+    <Import Project="packages\Microsoft.WindowsAppSDK.1.6.240923002\build\native\Microsoft.WindowsAppSDK.targets" Condition="Exists('packages\Microsoft.WindowsAppSDK.1.6.240923002\build\native\Microsoft.WindowsAppSDK.targets')" />
+    <Import Project="packages\Microsoft.Web.WebView2.1.0.2651.64\build\native\Microsoft.Web.WebView2.targets" Condition="Exists('packages\Microsoft.Web.WebView2.1.0.2651.64\build\native\Microsoft.Web.WebView2.targets')" />
+  </ImportGroup>
+  <PropertyGroup>
+    <BeforeClCompileTargets>
+      $(BeforeClCompileTargets);
+      MarkupCompilePass1;
+      MarkupCompilePass2
+    </BeforeClCompileTargets>
+    <AfterClCompileTargets>
+      $(AfterClCompileTargets);
+      CompileXamlGeneratedFiles
+    </AfterClCompileTargets>
+    <BuildLinkTargets>
+      AddMicrosoftWindowsAppSDKPayloadFiles;
+      CreateWinRTRegistration;
+      $(BuildLinkTargets)
+    </BuildLinkTargets>
+  </PropertyGroup>
+  <Target Name="BusterPopulateXamlWinMDReferences"
+          BeforeTargets="MarkupCompilePass1;MarkupCompilePass2"
+          DependsOnTargets="ResolveReferences;GetCppWinRTDirectWinMDReferences;GetCppWinRTPlatformWinMDReferences">
+    <ItemGroup>
+      <ReferencePath Include="@(CppWinRTDirectWinMDReferences)" />
+      <ReferencePath Include="@(CppWinRTPlatformWinMDReferences)" />
+      <ReferencePath Include="packages\Microsoft.Web.WebView2.1.0.2651.64\lib\Microsoft.Web.WebView2.Core.winmd"
+                     Condition="Exists('packages\Microsoft.Web.WebView2.1.0.2651.64\lib\Microsoft.Web.WebView2.Core.winmd')" />
+      <WinMDReferenceToCompile Include="@(ReferencePath)" Condition="'%(Extension)' == '.winmd'" />
+    </ItemGroup>
+  </Target>
+  <Target Name="BusterIncludeXamlObjInLink"
+          BeforeTargets="Link"
+          AfterTargets="CompileXamlGeneratedFiles">
+    <ItemGroup>
+      <Link Include="$(IntDir)XamlMetaDataProvider.obj" Condition="Exists('$(IntDir)XamlMetaDataProvider.obj')" />
+    </ItemGroup>
+  </Target>
+  <Target Name="BusterStageSelfContainedWinUI"
+          AfterTargets="Build"
+          DependsOnTargets="ExtractMicrosoftWindowsAppSDKMsixFiles">
+    <ItemGroup>
+      <_BusterWinAppSdkPayload Include="$(MicrosoftWindowsAppSDKMsixContent)\**\*.dll" />
+      <_BusterWinAppSdkPayload Include="$(MicrosoftWindowsAppSDKMsixContent)\**\*.mui" />
+      <_BusterWinAppSdkPayload Include="$(MicrosoftWindowsAppSDKMsixContent)\**\*.pri" />
+      <_BusterWinAppSdkPayload Include="$(MicrosoftWindowsAppSDKMsixContent)\**\*.xbf" />
+      <_BusterWinAppSdkPayload Include="$(MicrosoftWindowsAppSDKMsixContent)\**\*.xaml" />
+      <_BusterWinAppSdkPayload Include="$(MicrosoftWindowsAppSDKMsixContent)\**\*.png" />
+      <_BusterWinAppSdkPayload Include="$(MicrosoftWindowsAppSDKMsixContent)\**\restartAgent.exe" />
+      <_BusterAppXbf Include="$(GeneratedFilesDir)*.xbf" />
+      <_BusterAssets Include="$(ProjectDir)..\assets\**\*.*" />
+      <_BusterWinUiPris Include="$(MicrosoftWindowsAppSDKMsixContent)\**\*.pri" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_BusterWinAppSdkPayload)"
+          DestinationFiles="@(_BusterWinAppSdkPayload->'$(OutDir)%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(_BusterAppXbf)"
+          DestinationFolder="$(OutDir)"
+          SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(_BusterAssets)"
+          DestinationFiles="@(_BusterAssets->'$(OutDir)assets\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(ProjectDir)..\target\release\buster_ffi.dll"
+          DestinationFolder="$(OutDir)"
+          Condition="Exists('$(ProjectDir)..\target\release\buster_ffi.dll')"
+          SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(ProjectDir)..\target\release\busterctl.exe"
+          DestinationFolder="$(OutDir)"
+          Condition="Exists('$(ProjectDir)..\target\release\busterctl.exe')"
+          SkipUnchangedFiles="true" />
+    <PropertyGroup>
+      <_MakePriExe>$(WindowsSdkDir)bin\$(TargetPlatformVersion)\x64\makepri.exe</_MakePriExe>
+      <_MakePriExe Condition="!Exists('$(_MakePriExe)')">$(MSBuildProgramFiles32)\Windows Kits\10\bin\10.0.26100.0\x64\makepri.exe</_MakePriExe>
+      <_PriStagingDir>$(IntDir)PriStaging\</_PriStagingDir>
+    </PropertyGroup>
+    <RemoveDir Directories="$(_PriStagingDir)" Condition="Exists('$(_PriStagingDir)')" />
+    <MakeDir Directories="$(_PriStagingDir)" />
+    <Copy SourceFiles="@(_BusterAppXbf)" DestinationFolder="$(_PriStagingDir)" />
+    <Copy SourceFiles="@(_BusterWinUiPris)"
+          DestinationFiles="@(_BusterWinUiPris->'$(_PriStagingDir)%(RecursiveDir)%(Filename)%(Extension)')" />
+    <Copy SourceFiles="@(_BusterAssets)"
+          DestinationFiles="@(_BusterAssets->'$(_PriStagingDir)assets\%(RecursiveDir)%(Filename)%(Extension)')" />
+    <Exec Condition="Exists('$(_MakePriExe)')"
+          Command="&quot;$(_MakePriExe)&quot; createconfig /cf &quot;$(IntDir)priconfig.xml&quot; /dq en-US /o &amp;&amp; &quot;$(_MakePriExe)&quot; new /pr &quot;$(_PriStagingDir).&quot; /cf &quot;$(IntDir)priconfig.xml&quot; /of &quot;$(OutDir)resources.pri&quot; /o" />
+    <Copy SourceFiles="$(OutDir)BusterVPN.exe"
+          DestinationFiles="$(OutDir)buster-app.exe"
+          Condition="Exists('$(OutDir)BusterVPN.exe')"
+          OverwriteReadOnlyFiles="true" />
+  </Target>
+</Project>

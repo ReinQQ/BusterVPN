@@ -2,37 +2,42 @@
 
 # BusterVPN
 
-![Version](https://img.shields.io/badge/version-1.6.1-blue)
+![Version](https://img.shields.io/badge/version-2.0.0-blue)
 ![Rust](https://img.shields.io/badge/Rust-2021%20Edition-orange?logo=rust)
-![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri)
-![Svelte](https://img.shields.io/badge/Svelte-5-FF3E00?logo=svelte)
-![Tailwind](https://img.shields.io/badge/Tailwind%20CSS-3.4-38B2AC?logo=tailwind-css)
-![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D6?logo=windows)
+![WinUI 3](https://img.shields.io/badge/WinUI%203-C%2B%2B%2FWinRT-0078D4?logo=windows)
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%201809%2B%20%2F%2011%20(x64)-0078D6?logo=windows)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-**Desktop VPN client and background process supervisor for Windows.**  
-Built with Rust, Tauri v2, Svelte 5, and Tailwind CSS. Powered by a high-performance hybrid architecture: **Sing-box v1.14+** as the primary TUN, `.srs` routing, and multi-protocol engine, combined with an on-demand **Xray-core v26.11.9** local SOCKS5 sidecar for VLESS Reality post-quantum (`X25519MLKEM768`) handshakes.
+**Native WinUI 3 desktop VPN client and background process supervisor for Windows.**  
+Built with C++/WinRT (Windows App SDK 1.6), a panic-safe Rust FFI bridge (`buster_ffi.dll`), and a privileged Windows Service (`buster-service.exe`). Powered by **Sing-box v1.14+** as the primary TUN, `.srs` routing, and multi-protocol engine, paired with an on-demand **Xray-core v26.11.9** local SOCKS5 sidecar for VLESS Reality post-quantum (`X25519MLKEM768`) handshakes.
 
 </div>
 
-## Architecture Overview (v1.6.1)
+## Architecture Overview (v2.0.0)
 
-BusterVPN decouples privileged network configuration from the unprivileged user interface. The system comprises five modular components:
+BusterVPN decouples user-session UI and WinINET proxy operations from privileged adapter, routing, and firewall management:
 
 ```
 +------------------------------------------------------------------------+
-| User Session (Elevated / requireAdministrator)                         |
+| User Session (Unpackaged WinUI 3 C++/WinRT + Rust FFI Bridge)          |
 |                                                                        |
 |  +---------------------------+       +------------------------------+  |
-|  |       buster-app          |       |          busterctl           |  |
-|  |  Tauri v2 + Svelte 5 GUI  |       |        CLI Utility           |  |
-|  |   (requireAdministrator)  |       |  (status, connect, service)  |  |
+|  |   BusterVPN.exe (WinUI 3) |       |          busterctl           |  |
+|  |  Mica/Acrylic Search UI   |       |        CLI Utility           |  |
+|  |   8 Themes · FFI Bridge   |       |  (status, connect, service)  |  |
 |  +-------------+-------------+       +--------------+---------------+  |
+|                | C ABI (`buster_ffi.dll`)           |                  |
+|                v                                    |                  |
+|  +---------------------------+                      |                  |
+|  | crates/buster-ffi         |                      |                  |
+|  | DPAPI Stores, Fuzzy Search|                      |                  |
+|  | HKCU WinINET, Updater     |                      |                  |
+|  +-------------+-------------+                      |                  |
 +----------------|------------------------------------|------------------+
-                 | Named Pipe IPC                     |
+                 | Named Pipe IPC (bounded 2 MiB \n)  |
                  | (\\.\pipe\BusterVPNService)         |
 +----------------v------------------------------------v------------------+
-| Windows Service (Privileged / SYSTEM)                                  |
+| Windows Service (Privileged / LocalSystem)                             |
 |                                                                        |
 |  +------------------------------------------------------------------+  |
 |  |                        buster-service                            |  |
@@ -44,7 +49,7 @@ BusterVPN decouples privileged network configuration from the unprivileged user 
 +------------------------------------|-----------------------------------+
                                      | Supervises (SafeJobObject)
 +------------------------------------v-----------------------------------+
-| Network Engine Layer                                                   |
+| Network Engine Layer (`cores/`)                                        |
 |                                                                        |
 |  +------------------------------------------------------------------+  |
 |  |                    sing-box.exe (v1.14+)                         |  |
@@ -60,123 +65,48 @@ BusterVPN decouples privileged network configuration from the unprivileged user 
 +------------------------------------------------------------------------+
 ```
 
-1. **`buster-service`**: Privileged Windows Service (`SERVICE_WIN32_OWN_PROCESS`) managing Wintun TUN interfaces, physical gateway discovery, static `/32` bypass routing, Windows Firewall rules, and core child processes inside Win32 Job Objects. Exposes a local Named Pipe IPC server (`\\.\pipe\BusterVPNService`) accessible without UAC prompts. Supports automatic tunnel connection at system boot prior to user login.
-2. **`buster-app`**: Tauri v2 desktop application configured with `requireAdministrator` manifest. Delegates privileged routing, adapter, and firewall actions to `buster-service` via Named Pipe IPC when available; seamlessly handles local Wintun TUN, routing, and Kill Switch directly out-of-the-box if the background service is absent. Manages user-session WinINET proxy settings (`HKCU`).
-3. **`busterctl`**: Lightweight command-line utility communicating directly with `buster-service` over Named Pipe IPC for headless automation, scripting, and service lifecycle management (`status`, `connect`, `disconnect`, `logs`, `service install|uninstall|start|stop`).
-4. **`buster-core`**: Platform-agnostic configuration builder and link parser library supporting Sing-box JSON, Xray JSON, and Hysteria YAML formats.
-5. **`buster-windows`**: Native Windows API bindings for DPAPI encryption, Job Objects, routing tables, COM Windows Firewall, Named Pipe IPC, and Service Control Manager interactions.
+1. **`winui-cpp` (`BusterVPN.exe` + `buster-app.exe` transition binary)**: Unpackaged WinUI 3 C++/WinRT popover inspired by Windows 11 Search. Supports native Mica/DesktopAcrylic backdrop fallback, taskbar-safe positioning, 8 Russian themes (including Light Mode «Единорог»), local `Inter` / `Unbounded` / `JetBrains Mono` typography, global `Alt+Shift+V` hotkey, tray icon, instant `ip`/`status`/`ping` quick commands, fuzzy RU/EN server search, Smart Connect, and UI lock on `TUN-режим` / `Системный прокси` whenever VPN is busy.
+2. **`crates/buster-ffi` (`buster_ffi.dll`)**: Panic-safe C ABI (`std::panic::catch_unwind`, UTF-8 JSON payloads, `buster_free_string`) exposing DPAPI stores, fuzzy search, Smart Connect, routing presets, `build_connect_params`, HKCU WinINET proxy management, IP/DNS/WebRTC leak diagnostics, conflict detection, maintenance actions, core verification, and backward-compatible `1.6.1 -> 2.0.0` transition updater (`docs/UPDATER_TRANSITION.md`).
+3. **`crates/buster-service` (`buster-service.exe`)**: Privileged Windows Service (`LocalSystem`) managing Wintun TUN adapters, `/32` physical bypass routes, COM Windows Firewall Kill Switch, `sync_runtime_assets`, and `SafeJobObject` supervision over bounded Named Pipe IPC.
+4. **`crates/buster-ctl` (`busterctl.exe`)**: Lightweight CLI over Named Pipe IPC for headless automation and service management.
+5. **`crates/buster-core` & `crates/buster-windows`**: Shared protocol parsers, Sing-box/Xray config builders, fuzzy search, DPAPI persistence, Win32 Job Objects, COM firewall, and bounded IPC framing.
 
 ---
 
-## Hybrid Engine & Protocol Support
+## Hybrid Engine & Operating Modes
 
-BusterVPN v1.6.1 features an optimized hybrid engine combining `sing-box.exe` and `xray.exe`:
-
-### 1. Primary Engine: Sing-box Core (`sing-box.exe` v1.14+)
-Provides system-wide TUN routing and protocol handling using compiled `.srs` (`rule_set`) binary databases (`geosite-ru.srs`, `geoip-ru.srs`):
-- **Hysteria 2**: Native UDP port-hopping ranges, Salamander obfuscation, and bandwidth hints.
-- **TUIC v5**: QUIC transport with BBR/Cubic congestion control and ALPN negotiation.
-- **WireGuard**: Kernel-mode TUN endpoints with private keys, pre-shared keys, allowed IPs, and MTU tuning.
-- **ShadowTLS & AnyTLS**: Multi-stage TLS handshakes camouflaged behind legitimate third-party servers.
-- **Trojan, Shadowsocks (AEAD 2022 & legacy), VMess**.
-- **Leak-Free DNS**: System DNS hijacking with remote DoH/UDP resolver routing through proxy and domestic `.ru`/`.su` queries through local DNS.
-
-### 2. Post-Quantum Sidecar: Xray-core (`xray.exe` v26.11.9)
-Modern Xray servers (v26.9.8+ / v26.11.9+) enforce hybrid post-quantum key exchange (`X25519MLKEM768`) in Reality ClientHello. Upstream `sing-box`'s uTLS fork strips ML-KEM extension groups, causing VLESS Reality handshakes to fail.
-- BusterVPN solves this seamlessly: when connecting to a VLESS Reality profile, the coordinator automatically writes a minimal standalone Xray config (zero `.dat` files and zero TUN needed) and launches `xray.exe` as a local SOCKS5 sidecar (`127.0.0.1:10810`) inside the same Win32 `SafeJobObject`.
-- `sing-box` routes the proxy traffic through this localhost detour while retaining exclusive ownership of the Wintun adapter, `.srs` routing rules, DNS hijacking, and Kill Switch protection.
-- All non-VLESS protocols connect directly through `sing-box.exe` in single-process mode.
-
----
-
-## Operating Modes
-
-- **TUN Mode (Virtual Network Adapter)**: Routes system traffic through a `wintun.dll` TUN interface. Pins the server IP via a `/32` physical interface route, sets adapter metric priority, and configures leak-free DNS resolvers.
-- **System Proxy Mode**: Configures WinINET per-user HTTP/HTTPS/SOCKS5 proxy settings in `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` with live notify via `InternetSetOptionW`.
-- **Dual Mode (TUN + Proxy)**: Simultaneously establishes both Wintun routing and system proxy for environments where specific software ignores non-proxy network routes.
-- **Process Split Tunneling**: Per-application routing rules allowing selected executables (`.exe`) to bypass the VPN or route strictly through the tunnel interface.
-
----
-
-## Security & Diagnostics
-
-- **Fail-Closed Windows Firewall Kill Switch**: Modifies Windows Filtering Platform rules via COM `INetFwPolicy2` to block outbound traffic by default, whitelisting only loopback (`127.0.0.1/8`), local subnet DHCP/DNS, core binaries, and pinned `/32` server IP destinations.
-- **Win32 Job Object Containment**: Subordinate core processes run inside a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Process termination of the parent or service guarantees immediate kernel-level termination of child core processes.
-- **DPAPI Credential Storage**: Profile configurations, private keys, and subscription links are encrypted at rest using Windows DPAPI (`CryptProtectData`) with purpose-bound entropy salts.
-- **Streamer IP Masking ("Eye" Toggle)**: Dashboard toggle persists masked IP display state in `localStorage` across restarts to prevent accidental exposure during screenshots or live streaming.
-- **WebRTC & DNS Leak Verification**: Fast concurrent diagnostic routines execute asynchronous STUN UDP probes (`stun.l.google.com:19302` / `stun1.l.google.com:19302`) with strict 1.2s timeouts and evaluate DNS resolvers to verify that no non-tunnel public IP addresses leak.
-- **Inline SVG Service Icons**: Crisp, lightweight vector icons for major services (YouTube, Telegram, Discord, Steam, OpenAI, Twitch, etc.) across routing rules and logs.
-
----
-
-## CLI Reference (`busterctl`)
-
-```bash
-# Query connection and service status
-busterctl status
-
-# Connect to the default or active profile
-busterctl connect
-
-# Connect to a specific profile by ID or name
-busterctl connect --profile "Frankfurt-Reality"
-
-# Disconnect active tunnel
-busterctl disconnect
-
-# Tail recent service logs
-busterctl logs --tail 50
-
-# Windows Service management (requires Administrator prompt)
-busterctl service status
-busterctl service install
-busterctl service start
-busterctl service stop
-busterctl service uninstall
-```
+- **Primary Engine (`sing-box.exe` + `wintun.dll` + `geosite-ru.srs` + `geoip-ru.srs`)**: Handles TUN routing, leak-free DNS hijacking, Hysteria 2, TUIC v5, WireGuard, ShadowTLS, AnyTLS, Trojan, Shadowsocks, and VMess.
+- **Post-Quantum Sidecar (`xray.exe`)**: Enforced for all VLESS Reality profiles via localhost SOCKS5 detour (`127.0.0.1:10810`), with zero fallback.
+- **Operating Modes & Toggle Lock**: TUN Mode, HKCU System Proxy (WinINET), Dual Mode, Process Split Tunneling, and Fail-Closed Kill Switch. Switching TUN or System Proxy is locked both in UI and FFI whenever a tunnel is `Connecting`, `Connected`, or `Disconnecting`.
 
 ---
 
 ## Building from Source
 
 ### Prerequisites
-- Windows 10 / 11 (x64)
-- Rust 1.85+ with MSVC toolchain (`x86_64-pc-windows-msvc`)
-- Node.js 20+ and npm
-- Visual Studio Build Tools (C++ workload)
+- Windows 10 (1809+, build 17763) or Windows 11 (x64)
+- Rust toolchain (`x86_64-pc-windows-msvc`)
+- Visual Studio C++ Build Tools (v145 / MSVC) + Windows SDK `10.0.26100.0`
 
 ### Build Steps
 
-1. **Clone repository and build backend crates:**
-   ```bash
-   git clone https://github.com/ReinQQ/BusterVPN.git
-   cd BusterVPN
+1. **Build Rust workspace libraries, service, CLI, and FFI DLL:**
+   ```powershell
+   cargo test --workspace
    cargo build --release --workspace
    ```
 
-2. **Build frontend assets:**
-   ```bash
-   cd crates/buster-app/frontend
-   npm install
-   npm run build
-   cd ../../..
+2. **Build WinUI 3 client (`Release | x64`):**
+   ```powershell
+   & "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\bin\MSBuild.exe" "winui-cpp\BusterVPN.WinUI.sln" /p:Configuration=Release /p:Platform=x64 /m
    ```
 
-3. **Run unit and integration test suite:**
-   ```bash
-   cargo test --workspace
-   ```
-
-4. **Package Tauri desktop application:**
-   ```bash
-   cd crates/buster-app
-   cargo tauri build --no-bundle
-   ```
-
-Binary artifacts are output to `target/release/`:
-- `buster-app.exe` — Desktop GUI client
-- `buster-service.exe` — Privileged background Windows Service
-- `busterctl.exe` — Command-line management tool
+Release outputs:
+- `winui-cpp\x64\Release\BusterVPN.exe` (with `buster-app.exe` copy, `buster_ffi.dll`, `resources.pri`, `assets\`, and WinAppSDK self-contained DLLs)
+- `target\release\buster_ffi.dll`
+- `target\release\buster-service.exe`
+- `target\release\busterctl.exe`
+- `cores\` (`sing-box.exe`, `xray.exe`, `wintun.dll`, `geosite-ru.srs`, `geoip-ru.srs`)
 
 ---
 
@@ -184,28 +114,21 @@ Binary artifacts are output to `target/release/`:
 
 ```
 BusterVPN/
-├── Cargo.toml                       # Workspace manifest
+├── Cargo.toml                       # Rust workspace manifest
+├── assets/                          # Shared app icons, 58 app SVGs, 252 country flags, TTF fonts
+├── cores/                           # Core network runtime binaries & .srs rule-sets
 ├── crates/
-│   ├── buster-core/                 # Protocol models, share link parsers, config builders
-│   ├── buster-windows/              # Win32 APIs: Named Pipe IPC, SCM, DPAPI, JobObject, routes
-│   ├── buster-service/              # Background Windows Service binary (buster-service.exe)
-│   ├── buster-ctl/                  # CLI management tool (busterctl.exe)
-│   └── buster-app/                  # Tauri v2 desktop application
-│       ├── app.manifest             # requireAdministrator application manifest
-│       ├── installer-hooks.nsi      # NSIS service installation hooks
-│       ├── src/                     # Tauri command handlers, AppState, SessionCoordinator
-│       └── frontend/                # Svelte 5 + Tailwind CSS web interface
+│   ├── buster-core/                 # Protocol models, parsers, config builders, fuzzy search, updater
+│   ├── buster-windows/              # Win32 APIs: Named Pipe IPC, SCM, DPAPI, JobObject, routes, diagnostics
+│   ├── buster-ffi/                  # C ABI DLL + header (crates/buster-ffi/include/buster_ffi.h)
+│   ├── buster-service/              # Privileged Windows Service (buster-service.exe)
+│   └── buster-ctl/                  # CLI management tool (busterctl.exe)
+├── winui-cpp/                       # Native WinUI 3 C++/WinRT popover client & NSIS hooks
 └── docs/
-    └── ARCHITECTURE.md              # Architectural specification and subsystem boundaries
+    ├── ARCHITECTURE.md              # Architectural specification and subsystem boundaries
+    └── UPDATER_TRANSITION.md        # 1.6.1 -> 2.0.0 transition update & user-data cleanup rules
 ```
-
----
 
 ## License
 
-BusterVPN is licensed under the [MIT License](LICENSE).
-
-### Third-Party Components
-- [sing-box](https://github.com/SagerNet/sing-box) — GNU General Public License v3.0 (GPL-3.0)
-- [Xray-core](https://github.com/XTLS/Xray-core) — Mozilla Public License 2.0 (MPL-2.0)
-- [Wintun](https://www.wintun.net/) — Prebuilt Binary License / GPL-2.0
+BusterVPN is licensed under the [MIT License](LICENSE). Third-party runtime components (`sing-box`, `Xray-core`, `Wintun`, `JetBrains Mono`, `Inter`, `Unbounded`) retain their respective upstream licenses.

@@ -24,6 +24,11 @@ pub struct ServerProfile {
     pub host: Option<String>,
     pub port: u16,
 
+    /// Canonical lowercase ISO-3166-1 alpha-2 country code (e.g. `"es"`, `"gr"`, `"it"`).
+    /// Backfilled automatically on load/parse when missing or invalid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+
     pub is_favorite: bool,
     pub last_latency_ms: Option<i64>,
     pub last_latency_at_utc: Option<DateTime<Utc>>,
@@ -32,15 +37,22 @@ pub struct ServerProfile {
 
 impl ServerProfile {
     pub fn new(name: impl Into<String>, backend: BackendKind, host: impl Into<String>, port: u16) -> Self {
+        let name = name.into();
+        let group = backend.display_name().to_string();
+        let host = host.into();
+        let country_code =
+            crate::country::infer_country_code_from_parts(&name, &group, Some(&host))
+                .map(str::to_string);
         Self {
             id: Uuid::new_v4(),
-            name: name.into(),
+            name,
             backend,
-            group: backend.display_name().to_string(),
+            group,
             subscription_id: None,
             raw_link: None,
-            host: Some(host.into()),
+            host: Some(host),
             port,
+            country_code,
             is_favorite: false,
             last_latency_ms: None,
             last_latency_at_utc: None,
@@ -55,14 +67,6 @@ impl ServerProfile {
             Some(h) if self.port > 0 => format!("{}:{}", h, self.port),
             Some(h) => h.clone(),
         }
-    }
-
-    pub fn initial(&self) -> String {
-        self.name
-            .chars()
-            .next()
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_else(|| "?".to_string())
     }
 
     pub fn validate(&self) -> Result<(), ConfigurationError> {
@@ -95,15 +99,23 @@ pub struct ParsedServer {
 
 impl ParsedServer {
     pub fn to_profile(&self, raw_link: Option<String>) -> ServerProfile {
+        let group = self.backend.display_name().to_string();
+        let country_code = crate::country::infer_country_code_from_parts(
+            &self.name,
+            &group,
+            self.host.as_deref(),
+        )
+        .map(str::to_string);
         ServerProfile {
             id: Uuid::new_v4(),
             name: self.name.clone(),
             backend: self.backend,
-            group: self.backend.display_name().to_string(),
+            group,
             subscription_id: None,
             raw_link,
             host: self.host.clone(),
             port: self.port,
+            country_code,
             is_favorite: false,
             last_latency_ms: None,
             last_latency_at_utc: None,

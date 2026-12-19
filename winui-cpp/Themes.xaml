@@ -1,0 +1,681 @@
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Complete static Unbounded weights (Light 300, Regular 400, Medium 500, SemiBold 600, Bold 700; zero synthetic bold) -->
+    <FontFamily x:Key="BusterLightFont">ms-appx:///assets/fonts/Unbounded-Light.ttf#Unbounded</FontFamily>
+    <FontFamily x:Key="BusterBodyFont">ms-appx:///assets/fonts/Unbounded-Regular.ttf#Unbounded</FontFamily>
+    <FontFamily x:Key="BusterDisplayRegularFont">ms-appx:///assets/fonts/Unbounded-Regular.ttf#Unbounded</FontFamily>
+    <FontFamily x:Key="BusterBodyMediumFont">ms-appx:///assets/fonts/Unbounded-Medium.ttf#Unbounded</FontFamily>
+    <FontFamily x:Key="BusterDisplayFont">ms-appx:///assets/fonts/Unbounded-SemiBold.ttf#Unbounded</FontFamily>
+    <FontFamily x:Key="BusterBodySemiBoldFont">ms-appx:///assets/fonts/Unbounded-SemiBold.ttf#Unbounded</FontFamily>
+    <FontFamily x:Key="BusterDisplayBoldFont">ms-appx:///assets/fonts/Unbounded-Bold.ttf#Unbounded</FontFamily>
+
+    <!-- Monospace strictly ONLY for raw service log rows and pasted share-link textboxes -->
+    <FontFamily x:Key="BusterMonoFont">ms-appx:///assets/fonts/JetBrainsMono-Regular.ttf#JetBrains Mono</FontFamily>
+
+    <!-- App-wide default font for all controls -->
+    <FontFamily x:Key="ContentControlThemeFontFamily">ms-appx:///assets/fonts/Unbounded-Regular.ttf#Unbounded</FontFamily>
+
+    <!-- Core Liquid Glass & semantic brushes (mutated in place by ThemeManager::ApplyToWindow) -->
+    <SolidColorBrush x:Key="BusterSurfaceBrush" Color="#E007080C" />
+    <SolidColorBrush x:Key="BusterCardBrush" Color="#78111827" />
+    <SolidColorBrush x:Key="BusterCardAltBrush" Color="#66162033" />
+    <SolidColorBrush x:Key="BusterBorderBrush" Color="#28FFFFFF" />
+    <SolidColorBrush x:Key="BusterSubtleBorderBrush" Color="#1EFFFFFF" />
+    <SolidColorBrush x:Key="BusterRowHoverBrush" Color="#18FFFFFF" />
+    <SolidColorBrush x:Key="BusterAccentBrush" Color="#FF6366F1" />
+    <SolidColorBrush x:Key="BusterAccentHoverBrush" Color="#FF818CF8" />
+    <SolidColorBrush x:Key="BusterAccentPressedBrush" Color="#FF4F46E5" />
+    <SolidColorBrush x:Key="BusterAccentSecondaryBrush" Color="#FF4F46E5" />
+    <SolidColorBrush x:Key="BusterAccentTextBrush" Color="#FFFFFFFF" />
+    <SolidColorBrush x:Key="BusterSecondaryBgBrush" Color="#7A1E293B" />
+    <SolidColorBrush x:Key="BusterSecondaryHoverBrush" Color="#B82B3B55" />
+    <SolidColorBrush x:Key="BusterSecondaryPressedBrush" Color="#D8334155" />
+    <SolidColorBrush x:Key="BusterSwatchBorderBrush" Color="#2EFFFFFF" />
+    <SolidColorBrush x:Key="BusterTextPrimaryBrush" Color="#FFF8FAFC" />
+    <SolidColorBrush x:Key="BusterTextSecondaryBrush" Color="#FFCBD5E1" />
+    <SolidColorBrush x:Key="BusterTextMutedBrush" Color="#FF94A3B8" />
+    <SolidColorBrush x:Key="BusterEmeraldBrush" Color="#FF10B981" />
+    <SolidColorBrush x:Key="BusterAmberBrush" Color="#FFF59E0B" />
+    <SolidColorBrush x:Key="BusterRoseBrush" Color="#FFF43F5E" />
+    <SolidColorBrush x:Key="BusterToastBrush" Color="#F20F1524" />
+    <SolidColorBrush x:Key="BusterSwatchSelectedBrush" Color="#FF6366F1" />
+
+    <!-- Minimalist Hero Power Button brushes (mutated in place for Dark/Light and Disconnected/Connected states) -->
+    <SolidColorBrush x:Key="BusterHeroButtonBgBrush" Color="#14FFFFFF" />
+    <SolidColorBrush x:Key="BusterHeroButtonHoverBrush" Color="#1EFFFFFF" />
+    <SolidColorBrush x:Key="BusterHeroConnectedBgBrush" Color="#FF6366F1" />
+    <SolidColorBrush x:Key="BusterHeroButtonBorderBrush" Color="#2EFFFFFF" />
+    <SolidColorBrush x:Key="BusterHeroButtonHoverBorderBrush" Color="#FF6366F1" />
+    <SolidColorBrush x:Key="BusterHeroButtonIconBrush" Color="#FFF8FAFC" />
+
+    <!-- Dedicated custom ToggleSwitch brushes (mutated in place by ThemeManager; never overridden by WinUI generic.xaml) -->
+    <SolidColorBrush x:Key="BusterToggleOffTrackBrush" Color="#991E293B" />
+    <SolidColorBrush x:Key="BusterToggleOffTrackHoverBrush" Color="#CC334155" />
+    <SolidColorBrush x:Key="BusterToggleOffBorderBrush" Color="#FF64748B" />
+    <SolidColorBrush x:Key="BusterToggleOffBorderHoverBrush" Color="#FF94A3B8" />
+    <SolidColorBrush x:Key="BusterToggleOffKnobBrush" Color="#FFE2E8F0" />
+    <SolidColorBrush x:Key="BusterToggleOnTrackBrush" Color="#FF6366F1" />
+    <SolidColorBrush x:Key="BusterToggleOnTrackHoverBrush" Color="#FF818CF8" />
+    <SolidColorBrush x:Key="BusterToggleOnKnobBrush" Color="#FFFFFFFF" />
+
+    <!-- Self-contained Custom ToggleSwitch Template (seamless borderless ON pill, separated OFF fill+stroke, crisp Ellipse knob) -->
+    <Style x:Key="BusterToggleSwitchStyle" TargetType="ToggleSwitch">
+        <Setter Property="MinWidth" Value="44" />
+        <Setter Property="MinHeight" Value="24" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="HorizontalAlignment" Value="Left" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="UseLayoutRounding" Value="True" />
+        <Setter Property="ManipulationMode" Value="System,TranslateX" />
+        <Setter Property="OnContent" Value="" />
+        <Setter Property="OffContent" Value="" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ToggleSwitch">
+                    <Grid x:Name="SwitchAreaGrid"
+                          Width="44"
+                          Height="24"
+                          Background="Transparent"
+                          UseLayoutRounding="True"
+                          Control.IsTemplateFocusTarget="True">
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CommonStates">
+                                <VisualState x:Name="Normal" />
+                                <VisualState x:Name="PointerOver">
+                                    <VisualState.Setters>
+                                        <Setter Target="OffTrackFill.Background" Value="{StaticResource BusterToggleOffTrackHoverBrush}" />
+                                        <Setter Target="OffTrackStroke.BorderBrush" Value="{StaticResource BusterToggleOffBorderHoverBrush}" />
+                                        <Setter Target="SwitchKnobBounds.Background" Value="{StaticResource BusterToggleOnTrackHoverBrush}" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Pressed">
+                                    <VisualState.Setters>
+                                        <Setter Target="OffTrackFill.Background" Value="{StaticResource BusterToggleOffTrackHoverBrush}" />
+                                        <Setter Target="OffTrackStroke.BorderBrush" Value="{StaticResource BusterToggleOffBorderHoverBrush}" />
+                                        <Setter Target="SwitchKnobBounds.Background" Value="{StaticResource BusterToggleOnTrackHoverBrush}" />
+                                        <Setter Target="SwitchAreaGrid.Opacity" Value="0.88" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Disabled">
+                                    <VisualState.Setters>
+                                        <Setter Target="SwitchAreaGrid.Opacity" Value="0.48" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                            </VisualStateGroup>
+
+                            <VisualStateGroup x:Name="ToggleStates">
+                                <VisualStateGroup.Transitions>
+                                    <!-- Symmetric Off -> On smooth glide (180ms cubic ease-out + subtle fluid knob stretch + 160ms track crossfade) -->
+                                    <VisualTransition From="Off" To="On" GeneratedDuration="0:0:0.18">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="KnobTranslateTransform"
+                                                             Storyboard.TargetProperty="X"
+                                                             From="0"
+                                                             To="20"
+                                                             Duration="0:0:0.18">
+                                                <DoubleAnimation.EasingFunction>
+                                                    <CubicEase EasingMode="EaseOut" />
+                                                </DoubleAnimation.EasingFunction>
+                                            </DoubleAnimation>
+                                            <DoubleAnimationUsingKeyFrames Storyboard.TargetName="KnobScaleTransform"
+                                                                           Storyboard.TargetProperty="ScaleX">
+                                                <DiscreteDoubleKeyFrame KeyTime="0:0:0" Value="1.0" />
+                                                <EasingDoubleKeyFrame KeyTime="0:0:0.065" Value="1.18">
+                                                    <EasingDoubleKeyFrame.EasingFunction>
+                                                        <CubicEase EasingMode="EaseOut" />
+                                                    </EasingDoubleKeyFrame.EasingFunction>
+                                                </EasingDoubleKeyFrame>
+                                                <EasingDoubleKeyFrame KeyTime="0:0:0.18" Value="1.0">
+                                                    <EasingDoubleKeyFrame.EasingFunction>
+                                                        <CubicEase EasingMode="EaseOut" />
+                                                    </EasingDoubleKeyFrame.EasingFunction>
+                                                </EasingDoubleKeyFrame>
+                                            </DoubleAnimationUsingKeyFrames>
+                                            <DoubleAnimation Storyboard.TargetName="SwitchKnobBounds"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             From="0"
+                                                             To="1"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="OffTrackFill"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             From="1"
+                                                             To="0"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="OffTrackStroke"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             From="1"
+                                                             To="0"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="SwitchKnobOn"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             From="0"
+                                                             To="1"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="SwitchKnobOff"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             From="1"
+                                                             To="0"
+                                                             Duration="0:0:0.16" />
+                                        </Storyboard>
+                                    </VisualTransition>
+
+                                    <!-- Symmetric On -> Off smooth glide (explicit From=20 -> To=0 prevents VSM snap-back!) -->
+                                    <VisualTransition From="On" To="Off" GeneratedDuration="0:0:0.18">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="KnobTranslateTransform"
+                                                             Storyboard.TargetProperty="X"
+                                                             From="20"
+                                                             To="0"
+                                                             Duration="0:0:0.18">
+                                                <DoubleAnimation.EasingFunction>
+                                                    <CubicEase EasingMode="EaseOut" />
+                                                </DoubleAnimation.EasingFunction>
+                                            </DoubleAnimation>
+                                            <DoubleAnimationUsingKeyFrames Storyboard.TargetName="KnobScaleTransform"
+                                                                           Storyboard.TargetProperty="ScaleX">
+                                                <DiscreteDoubleKeyFrame KeyTime="0:0:0" Value="1.0" />
+                                                <EasingDoubleKeyFrame KeyTime="0:0:0.065" Value="1.18">
+                                                    <EasingDoubleKeyFrame.EasingFunction>
+                                                        <CubicEase EasingMode="EaseOut" />
+                                                    </EasingDoubleKeyFrame.EasingFunction>
+                                                </EasingDoubleKeyFrame>
+                                                <EasingDoubleKeyFrame KeyTime="0:0:0.18" Value="1.0">
+                                                    <EasingDoubleKeyFrame.EasingFunction>
+                                                        <CubicEase EasingMode="EaseOut" />
+                                                    </EasingDoubleKeyFrame.EasingFunction>
+                                                </EasingDoubleKeyFrame>
+                                            </DoubleAnimationUsingKeyFrames>
+                                            <DoubleAnimation Storyboard.TargetName="SwitchKnobBounds"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             From="1"
+                                                             To="0"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="OffTrackFill"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             From="0"
+                                                             To="1"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="OffTrackStroke"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             From="0"
+                                                             To="1"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="SwitchKnobOn"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             From="1"
+                                                             To="0"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="SwitchKnobOff"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             From="0"
+                                                             To="1"
+                                                             Duration="0:0:0.16" />
+                                        </Storyboard>
+                                    </VisualTransition>
+
+                                    <!-- Smooth settle after thumb drag release -->
+                                    <VisualTransition From="Dragging" To="On" GeneratedDuration="0:0:0.18">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="KnobTranslateTransform"
+                                                             Storyboard.TargetProperty="X"
+                                                             To="20"
+                                                             Duration="0:0:0.18">
+                                                <DoubleAnimation.EasingFunction>
+                                                    <CubicEase EasingMode="EaseOut" />
+                                                </DoubleAnimation.EasingFunction>
+                                            </DoubleAnimation>
+                                            <DoubleAnimation Storyboard.TargetName="SwitchKnobBounds"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="1"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="OffTrackFill"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="0"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="OffTrackStroke"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="0"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="SwitchKnobOn"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="1"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="SwitchKnobOff"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="0"
+                                                             Duration="0:0:0.16" />
+                                        </Storyboard>
+                                    </VisualTransition>
+                                    <VisualTransition From="Dragging" To="Off" GeneratedDuration="0:0:0.18">
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="KnobTranslateTransform"
+                                                             Storyboard.TargetProperty="X"
+                                                             To="0"
+                                                             Duration="0:0:0.18">
+                                                <DoubleAnimation.EasingFunction>
+                                                    <CubicEase EasingMode="EaseOut" />
+                                                </DoubleAnimation.EasingFunction>
+                                            </DoubleAnimation>
+                                            <DoubleAnimation Storyboard.TargetName="SwitchKnobBounds"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="0"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="OffTrackFill"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="1"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="OffTrackStroke"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="1"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="SwitchKnobOn"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="0"
+                                                             Duration="0:0:0.16" />
+                                            <DoubleAnimation Storyboard.TargetName="SwitchKnobOff"
+                                                             Storyboard.TargetProperty="Opacity"
+                                                             To="1"
+                                                             Duration="0:0:0.16" />
+                                        </Storyboard>
+                                    </VisualTransition>
+                                </VisualStateGroup.Transitions>
+
+                                <VisualState x:Name="Dragging" />
+                                <VisualState x:Name="Off">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="KnobTranslateTransform"
+                                                         Storyboard.TargetProperty="X"
+                                                         To="0"
+                                                         Duration="0" />
+                                        <DoubleAnimation Storyboard.TargetName="SwitchKnobBounds"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0"
+                                                         Duration="0" />
+                                        <DoubleAnimation Storyboard.TargetName="OffTrackFill"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="1"
+                                                         Duration="0" />
+                                        <DoubleAnimation Storyboard.TargetName="OffTrackStroke"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="1"
+                                                         Duration="0" />
+                                        <DoubleAnimation Storyboard.TargetName="SwitchKnobOn"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0"
+                                                         Duration="0" />
+                                        <DoubleAnimation Storyboard.TargetName="SwitchKnobOff"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="1"
+                                                         Duration="0" />
+                                    </Storyboard>
+                                </VisualState>
+                                <VisualState x:Name="On">
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="KnobTranslateTransform"
+                                                         Storyboard.TargetProperty="X"
+                                                         To="20"
+                                                         Duration="0" />
+                                        <DoubleAnimation Storyboard.TargetName="SwitchKnobBounds"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="1"
+                                                         Duration="0" />
+                                        <DoubleAnimation Storyboard.TargetName="OffTrackFill"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0"
+                                                         Duration="0" />
+                                        <DoubleAnimation Storyboard.TargetName="OffTrackStroke"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0"
+                                                         Duration="0" />
+                                        <DoubleAnimation Storyboard.TargetName="SwitchKnobOn"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="1"
+                                                         Duration="0" />
+                                        <DoubleAnimation Storyboard.TargetName="SwitchKnobOff"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         To="0"
+                                                         Duration="0" />
+                                    </Storyboard>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
+
+                        <!-- OFF Pill Track: borderless fill + sibling transparent stroke overlay (eliminates Direct2D corner seam) -->
+                        <Border x:Name="OffTrackFill"
+                                Width="44"
+                                Height="24"
+                                CornerRadius="12"
+                                BorderThickness="0"
+                                UseLayoutRounding="True"
+                                Background="{StaticResource BusterToggleOffTrackBrush}"
+                                Opacity="1" />
+                        <Border x:Name="OffTrackStroke"
+                                Width="44"
+                                Height="24"
+                                CornerRadius="12"
+                                Background="{x:Null}"
+                                BorderThickness="1"
+                                UseLayoutRounding="True"
+                                BorderBrush="{StaticResource BusterToggleOffBorderBrush}"
+                                Opacity="1" />
+
+                        <!-- ON Pill Track: single solid borderless pill (zero overlapping stroke -> zero inner corner seam) -->
+                        <Border x:Name="SwitchKnobBounds"
+                                Width="44"
+                                Height="24"
+                                CornerRadius="12"
+                                BorderThickness="0"
+                                UseLayoutRounding="True"
+                                Background="{StaticResource BusterToggleOnTrackBrush}"
+                                Opacity="0" />
+
+                        <!-- Sliding Knob (16x16 borderless Ellipse inside 24x24 slot, slides X: 0 <-> 20 with subtle fluid stretch) -->
+                        <Grid x:Name="SwitchKnob"
+                              Width="24"
+                              Height="24"
+                              HorizontalAlignment="Left"
+                              VerticalAlignment="Center"
+                              UseLayoutRounding="True"
+                              IsHitTestVisible="False">
+                            <Grid.RenderTransform>
+                                <TranslateTransform x:Name="KnobTranslateTransform" />
+                            </Grid.RenderTransform>
+                            <Grid Width="16"
+                                  Height="16"
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Center"
+                                  RenderTransformOrigin="0.5,0.5">
+                                <Grid.RenderTransform>
+                                    <ScaleTransform x:Name="KnobScaleTransform" ScaleX="1.0" ScaleY="1.0" />
+                                </Grid.RenderTransform>
+                                <Ellipse x:Name="SwitchKnobOff"
+                                         Width="16"
+                                         Height="16"
+                                         Fill="{StaticResource BusterToggleOffKnobBrush}"
+                                         Opacity="1" />
+                                <Ellipse x:Name="SwitchKnobOn"
+                                         Width="16"
+                                         Height="16"
+                                         Fill="{StaticResource BusterToggleOnKnobBrush}"
+                                         Opacity="0" />
+                            </Grid>
+                        </Grid>
+
+                        <!-- Native ToggleSwitch interaction Thumb -->
+                        <Thumb x:Name="SwitchThumb"
+                               AutomationProperties.AccessibilityView="Raw"
+                               HorizontalAlignment="Stretch"
+                               VerticalAlignment="Stretch">
+                            <Thumb.Template>
+                                <ControlTemplate TargetType="Thumb">
+                                    <Border Background="Transparent" CornerRadius="12" />
+                                </ControlTemplate>
+                            </Thumb.Template>
+                        </Thumb>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Circular Minimalist Hero Power Button Style (108x108 clean flat host; zero shadows, zero orbs) -->
+    <Style x:Key="BusterHeroPowerButtonStyle" TargetType="Button">
+        <Setter Property="Width" Value="108" />
+        <Setter Property="Height" Value="108" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="CornerRadius" Value="54" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="Foreground" Value="{StaticResource BusterHeroButtonIconBrush}" />
+        <Setter Property="UseLayoutRounding" Value="True" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Grid x:Name="RootGrid"
+                          Background="Transparent"
+                          CornerRadius="{TemplateBinding CornerRadius}"
+                          UseLayoutRounding="True">
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CommonStates">
+                                <VisualState x:Name="Normal" />
+                                <VisualState x:Name="PointerOver" />
+                                <VisualState x:Name="Pressed" />
+                                <VisualState x:Name="Disabled">
+                                    <VisualState.Setters>
+                                        <Setter Target="RootGrid.Opacity" Value="0.62" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
+                        <ContentPresenter x:Name="ContentPresenter"
+                                          HorizontalContentAlignment="Center"
+                                          VerticalContentAlignment="Center"
+                                          Foreground="{TemplateBinding Foreground}"
+                                          Content="{TemplateBinding Content}" />
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Primary Accent Button Style (single borderless fill + optional overlay stroke; zero Direct2D corner seam) -->
+    <Style x:Key="BusterPrimaryButtonStyle" TargetType="Button">
+        <Setter Property="FontFamily" Value="{StaticResource BusterDisplayFont}" />
+        <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="CornerRadius" Value="10" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Background" Value="{StaticResource BusterAccentBrush}" />
+        <Setter Property="Foreground" Value="{StaticResource BusterAccentTextBrush}" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="UseLayoutRounding" Value="True" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Grid x:Name="RootGrid"
+                          Background="Transparent"
+                          UseLayoutRounding="True">
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CommonStates">
+                                <VisualState x:Name="Normal" />
+                                <VisualState x:Name="PointerOver">
+                                    <VisualState.Setters>
+                                        <Setter Target="FillBorder.Background" Value="{StaticResource BusterAccentHoverBrush}" />
+                                        <Setter Target="ContentPresenter.Foreground" Value="{StaticResource BusterAccentTextBrush}" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Pressed">
+                                    <VisualState.Setters>
+                                        <Setter Target="FillBorder.Background" Value="{StaticResource BusterAccentPressedBrush}" />
+                                        <Setter Target="ContentPresenter.Foreground" Value="{StaticResource BusterAccentTextBrush}" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Disabled">
+                                    <VisualState.Setters>
+                                        <Setter Target="RootGrid.Opacity" Value="0.52" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
+                        <Border x:Name="FillBorder"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="{TemplateBinding CornerRadius}"
+                                BorderThickness="0"
+                                UseLayoutRounding="True"
+                                IsHitTestVisible="False" />
+                        <Border x:Name="StrokeBorder"
+                                Background="{x:Null}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="{TemplateBinding CornerRadius}"
+                                UseLayoutRounding="True"
+                                IsHitTestVisible="False" />
+                        <ContentPresenter x:Name="ContentPresenter"
+                                          Padding="{TemplateBinding Padding}"
+                                          HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"
+                                          Foreground="{TemplateBinding Foreground}"
+                                          Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}" />
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Secondary Glass Pill / Card Button Style (separated fill + sibling stroke eliminates Direct2D corner aliasing) -->
+    <Style x:Key="BusterSecondaryButtonStyle" TargetType="Button">
+        <Setter Property="FontFamily" Value="{StaticResource BusterBodyMediumFont}" />
+        <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="CornerRadius" Value="10" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Background" Value="{StaticResource BusterSecondaryBgBrush}" />
+        <Setter Property="Foreground" Value="{StaticResource BusterTextPrimaryBrush}" />
+        <Setter Property="BorderBrush" Value="{StaticResource BusterSubtleBorderBrush}" />
+        <Setter Property="UseLayoutRounding" Value="True" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Grid x:Name="RootGrid"
+                          Background="Transparent"
+                          UseLayoutRounding="True">
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CommonStates">
+                                <VisualState x:Name="Normal" />
+                                <VisualState x:Name="PointerOver">
+                                    <VisualState.Setters>
+                                        <Setter Target="FillBorder.Background" Value="{StaticResource BusterSecondaryHoverBrush}" />
+                                        <Setter Target="StrokeBorder.BorderBrush" Value="{StaticResource BusterAccentBrush}" />
+                                        <Setter Target="ContentPresenter.Foreground" Value="{StaticResource BusterTextPrimaryBrush}" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Pressed">
+                                    <VisualState.Setters>
+                                        <Setter Target="FillBorder.Background" Value="{StaticResource BusterSecondaryPressedBrush}" />
+                                        <Setter Target="StrokeBorder.BorderBrush" Value="{StaticResource BusterAccentBrush}" />
+                                        <Setter Target="ContentPresenter.Foreground" Value="{StaticResource BusterTextPrimaryBrush}" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Disabled">
+                                    <VisualState.Setters>
+                                        <Setter Target="RootGrid.Opacity" Value="0.48" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
+                        <Border x:Name="FillBorder"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="{TemplateBinding CornerRadius}"
+                                BorderThickness="0"
+                                UseLayoutRounding="True"
+                                IsHitTestVisible="False" />
+                        <Border x:Name="StrokeBorder"
+                                Background="{x:Null}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="{TemplateBinding CornerRadius}"
+                                UseLayoutRounding="True"
+                                IsHitTestVisible="False" />
+                        <ContentPresenter x:Name="ContentPresenter"
+                                          Padding="{TemplateBinding Padding}"
+                                          HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"
+                                          Foreground="{TemplateBinding Foreground}"
+                                          Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}" />
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Outer Floating Navigation Capsule Container (Height=40, Padding=4, BorderThickness=1 -> OuterRadius=20, InnerRadius=15) -->
+    <Style x:Key="BusterNavigationContainerStyle" TargetType="Border">
+        <Setter Property="Padding" Value="4" />
+        <Setter Property="CornerRadius" Value="20" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Background" Value="{StaticResource BusterCardBrush}" />
+        <Setter Property="BorderBrush" Value="{StaticResource BusterSubtleBorderBrush}" />
+        <Setter Property="BackgroundSizing" Value="OuterBorderEdge" />
+        <Setter Property="UseLayoutRounding" Value="True" />
+    </Style>
+
+    <!-- Active Sliding Capsule Pill (single-layer anti-aliased pill, InnerRadius = OuterRadius(20) - Padding(4) - Border(1) = 15 = Height/2) -->
+    <Style x:Key="NavigationPillStyle" TargetType="Border">
+        <Setter Property="Height" Value="30" />
+        <Setter Property="CornerRadius" Value="15" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Background" Value="{StaticResource BusterAccentBrush}" />
+        <Setter Property="BorderBrush" Value="{StaticResource BusterSubtleBorderBrush}" />
+        <Setter Property="BackgroundSizing" Value="OuterBorderEdge" />
+        <Setter Property="UseLayoutRounding" Value="True" />
+        <Setter Property="IsHitTestVisible" Value="False" />
+    </Style>
+
+    <!-- Transparent Segmented Pill Button (paired with GPU sliding active pill behind it) -->
+    <Style x:Key="BusterSegmentedTabButtonStyle" TargetType="Button">
+        <Setter Property="FontFamily" Value="{StaticResource BusterBodyMediumFont}" />
+        <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="CornerRadius" Value="15" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{StaticResource BusterTextPrimaryBrush}" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="UseLayoutRounding" Value="True" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Grid x:Name="RootGrid"
+                          Background="Transparent"
+                          UseLayoutRounding="True">
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CommonStates">
+                                <VisualState x:Name="Normal" />
+                                <VisualState x:Name="PointerOver">
+                                    <VisualState.Setters>
+                                        <Setter Target="HoverFill.Background" Value="{StaticResource BusterRowHoverBrush}" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Pressed">
+                                    <VisualState.Setters>
+                                        <Setter Target="RootGrid.Opacity" Value="0.86" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Disabled">
+                                    <VisualState.Setters>
+                                        <Setter Target="RootGrid.Opacity" Value="0.48" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
+                        <Border x:Name="HoverFill"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="{TemplateBinding CornerRadius}"
+                                BorderThickness="0"
+                                UseLayoutRounding="True"
+                                IsHitTestVisible="False" />
+                        <ContentPresenter x:Name="ContentPresenter"
+                                          Padding="{TemplateBinding Padding}"
+                                          HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"
+                                          Foreground="{TemplateBinding Foreground}"
+                                          Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}" />
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Primary Top Navigation Item Style (exact concentric capsule match with NavigationPillStyle) -->
+    <Style x:Key="NavigationItemStyle" TargetType="Button" BasedOn="{StaticResource BusterSegmentedTabButtonStyle}">
+        <Setter Property="Height" Value="30" />
+        <Setter Property="CornerRadius" Value="15" />
+        <Setter Property="Padding" Value="8,0" />
+        <Setter Property="HorizontalAlignment" Value="Stretch" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="UseLayoutRounding" Value="True" />
+    </Style>
+</ResourceDictionary>

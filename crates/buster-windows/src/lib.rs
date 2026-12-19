@@ -2,6 +2,7 @@
 #![cfg(windows)]
 
 pub mod autostart;
+pub mod diagnostics;
 pub mod error;
 pub mod dpapi;
 pub mod firewall;
@@ -15,8 +16,10 @@ pub mod proxy;
 pub mod routes;
 pub mod running_processes;
 pub mod session_journal;
+pub mod storage;
 
 pub use autostart::*;
+pub use diagnostics::*;
 pub use error::*;
 pub use dpapi::*;
 pub use firewall::*;
@@ -30,3 +33,4 @@ pub use proxy::*;
 pub use routes::*;
 pub use running_processes::*;
 pub use session_journal::*;
+pub use storage::*;
