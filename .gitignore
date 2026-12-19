@@ -56,6 +56,7 @@ winui-cpp/*.pdb
 # Release bundles outside target/
 BusterVPN-*.zip
 BusterVPN_*_x64-setup.exe
+BusterVPN_Setup_*.exe
 
 # Tooling caches
 .shrink/
