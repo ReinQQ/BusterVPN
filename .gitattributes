@@ -1,0 +1,14 @@
+# Исключить ассеты, документацию и внешние пакеты из статистики языков GitHub
+assets/** linguist-vendored
+docs/** linguist-documentation
+winui-cpp/packages/** linguist-vendored
+winui-cpp/x64/** linguist-generated
+*.svg linguist-vendored
+*.json linguist-generated
+
+# Явно учитывать C++ / XAML / Rust / NSIS как исходный код проекта
+*.cpp linguist-detectable=true
+*.h linguist-detectable=true
+*.xaml linguist-detectable=true
+*.rs linguist-detectable=true
+*.nsi linguist-detectable=true
