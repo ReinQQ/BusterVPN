@@ -27,6 +27,7 @@ SetCompressorDictSize 32
 !define APP_EXE "BusterVPN.exe"
 !define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BusterVPN"
 !define LEGACY_INNO_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BusterVPN_is1"
+!define LEGACY_TAURI_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\app.bustervpn.client"
 !define SERVICE_NAME "BusterVPNService"
 
 Var PREV_INSTALL_DIR
@@ -71,6 +72,47 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "${APP_NAME} Setup"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${APP_VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "© ${APP_PUBLISHER}"
+
+!macro _CleanAllShortcuts
+  SetShellVarContext current
+  Delete "$SMPROGRAMS\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\*.lnk"
+  RMDir /r "$SMPROGRAMS\${APP_NAME}"
+  Delete "$SMPROGRAMS\buster-app.lnk"
+  Delete "$DESKTOP\${APP_NAME}.lnk"
+
+  SetShellVarContext all
+  Delete "$SMPROGRAMS\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\*.lnk"
+  RMDir /r "$SMPROGRAMS\${APP_NAME}"
+  Delete "$SMPROGRAMS\buster-app.lnk"
+  Delete "$DESKTOP\${APP_NAME}.lnk"
+!macroend
+
+!macro _PurgeUninstallRegKeys
+  SetRegView 32
+  DeleteRegKey HKLM "${UNINSTALL_REG_KEY}"
+  DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"
+  DeleteRegKey HKLM "${LEGACY_INNO_KEY}"
+  DeleteRegKey HKCU "${LEGACY_INNO_KEY}"
+  DeleteRegKey HKLM "${LEGACY_TAURI_KEY}"
+  DeleteRegKey HKCU "${LEGACY_TAURI_KEY}"
+
+  SetRegView 64
+  DeleteRegKey HKLM "${UNINSTALL_REG_KEY}"
+  DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"
+  DeleteRegKey HKLM "${LEGACY_INNO_KEY}"
+  DeleteRegKey HKCU "${LEGACY_INNO_KEY}"
+  DeleteRegKey HKLM "${LEGACY_TAURI_KEY}"
+  DeleteRegKey HKCU "${LEGACY_TAURI_KEY}"
+!macroend
+
+!macro _RefreshShellIconCache
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+  nsExec::ExecToStack '"$SYSDIR\ie4uinit.exe" -show'
+  Pop $0
+  Pop $1
+!macroend
 
 ; Strips surrounding quotes/spaces and trailing backslashes; returns "" if invalid chars remain.
 Function SanitizeDirPath
@@ -315,7 +357,7 @@ Function CleanOldInstallDir
   Delete "$R0\*.pri"
   Delete "$R0\*.xbf"
   Delete "$R0\*.xaml"
-  Delete "$R0\*.png"
+  Delete "$R0\WindowsAppRuntime.png"
   Delete "$R0\*.mui"
   Delete "$R0\*.winmd"
   Delete "$R0\*.pdb"
@@ -329,6 +371,101 @@ Function CleanOldInstallDir
   ${If} $R0 != $R3
     RMDir "$R0"
   ${EndIf}
+
+done:
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Pop $R0
+FunctionEnd
+
+; Purges legacy v2.0.0 self-contained WinUI 3 binaries/WinAppSDK payload left inside %LOCALAPPDATA%\BusterVPN\.
+; CRITICAL: Runs ONLY when $INSTDIR != "$LOCALAPPDATA\BusterVPN" and NEVER deletes user data:
+;   settings.json, profiles.dat, profiles.json, subscriptions.dat, subscriptions.json, *.log, logs\, runtime\.
+Function CleanLegacyLocalAppData
+  Push $R0
+  Push $R1
+  Push $R2
+  Push $R3
+
+  Push "$LOCALAPPDATA\BusterVPN"
+  Call SanitizeDirPath
+  Pop $R0
+  ${If} $R0 == ""
+    Goto done
+  ${EndIf}
+
+  Push $INSTDIR
+  Call SanitizeDirPath
+  Pop $R1
+  ${If} $R0 == $R1
+    Goto done
+  ${EndIf}
+
+  ${IfNot} ${FileExists} "$R0\*.*"
+    Goto done
+  ${EndIf}
+
+  DetailPrint "Очистка устаревших исполняемых файлов в $R0 (данные пользователя сохраняются)..."
+
+  ; Stop service cleanly if legacy busterctl.exe still sits in %LOCALAPPDATA%\BusterVPN
+  ${If} ${FileExists} "$R0\busterctl.exe"
+    nsExec::Exec '"$R0\busterctl.exe" service stop'
+    Pop $R1
+  ${EndIf}
+
+  ; Delete legacy executables and WinAppSDK payload files (strictly preserving *.json, *.dat, *.log)
+  Delete "$R0\${APP_EXE}"
+  Delete "$R0\buster-app.exe"
+  Delete "$R0\BusterVPN.WinUI.exe"
+  Delete "$R0\buster-service.exe"
+  Delete "$R0\busterctl.exe"
+  Delete "$R0\buster_ffi.dll"
+  Delete "$R0\RestartAgent.exe"
+  Delete "$R0\uninstall.exe"
+  Delete "$R0\Uninstall.exe"
+  Delete "$R0\unins000.exe"
+  Delete "$R0\unins000.dat"
+  Delete "$R0\resources.pri"
+  Delete "$R0\hysteria.exe"
+  Delete "$R0\hysteria_config.yaml"
+  Delete "$R0\geoip.dat"
+  Delete "$R0\geosite.dat"
+  Delete "$R0\WebView2Loader.dll"
+  Delete "$R0\WindowsAppRuntime.png"
+  Delete "$R0\*.dll"
+  Delete "$R0\*.pri"
+  Delete "$R0\*.xbf"
+  Delete "$R0\*.winmd"
+  Delete "$R0\*.mui"
+  Delete "$R0\*.xaml"
+  Delete "$R0\*.deps.json"
+  Delete "$R0\*.runtimeconfig.json"
+
+  ; Delete legacy app payload subfolders ONLY (never logs\ or runtime\)
+  RMDir /r "$R0\assets"
+  RMDir /r "$R0\cores"
+  RMDir /r "$R0\runtimes"
+  RMDir /r "$R0\EBWebView"
+  RMDir /r "$R0\Microsoft.UI.Xaml"
+
+  ; Delete Microsoft.* and WinAppSDK locale subfolders (*.mui / *.pri), skipping logs and runtime
+  FindFirst $R1 $R2 "$R0\*.*"
+  ${DoWhile} $R2 != ""
+    ${If} $R2 != "."
+    ${AndIf} $R2 != ".."
+    ${AndIf} $R2 != "logs"
+    ${AndIf} $R2 != "runtime"
+      StrCpy $R3 $R2 10
+      ${If} $R3 == "Microsoft."
+      ${OrIf} ${FileExists} "$R0\$R2\*.mui"
+      ${OrIf} ${FileExists} "$R0\$R2\*.pri"
+        RMDir /r "$R0\$R2"
+      ${EndIf}
+    ${EndIf}
+    FindNext $R1 $R2
+  ${Loop}
+  FindClose $R1
 
 done:
   Pop $R3
@@ -368,6 +505,31 @@ Function OnDirectoryLeave
   Pop $0
 FunctionEnd
 
+!macro _TryReadInstallLoc regView hive key
+  ${If} $0 == ""
+    SetRegView ${regView}
+    ReadRegStr $0 ${hive} "${key}" "InstallLocation"
+    ${If} $0 != ""
+      Push $0
+      Call AcceptSafeInstallDir
+      Pop $0
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro _TryReadUninstallDir regView hive key
+  ${If} $0 == ""
+    SetRegView ${regView}
+    ReadRegStr $0 ${hive} "${key}" "UninstallString"
+    ${If} $0 != ""
+      Push $0
+      Call ParentDirFromUninstallString
+      Call AcceptSafeInstallDir
+      Pop $0
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 Function .onInit
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP|MB_OK "BusterVPN ${APP_VERSION} requires 64-bit Windows (x64)."
@@ -377,78 +539,28 @@ Function .onInit
   ; Always start from the clean unquoted default outside the user-data directory.
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\BusterVPN"
   StrCpy $PREV_INSTALL_DIR ""
+  StrCpy $0 ""
 
-  ; Detect an existing v1.6.1 / v2.x installation directory safely (stripping quotes and blocking user-data path).
-  ReadRegStr $0 HKCU "${UNINSTALL_REG_KEY}" "InstallLocation"
-  ${If} $0 != ""
-    Push $0
-    Call AcceptSafeInstallDir
-    Pop $0
-  ${EndIf}
-  ${If} $0 == ""
-    ReadRegStr $0 HKLM "${UNINSTALL_REG_KEY}" "InstallLocation"
-    ${If} $0 != ""
-      Push $0
-      Call AcceptSafeInstallDir
-      Pop $0
-    ${EndIf}
-  ${EndIf}
-  ${If} $0 == ""
-    ReadRegStr $0 HKLM "Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\BusterVPN" "InstallLocation"
-    ${If} $0 != ""
-      Push $0
-      Call AcceptSafeInstallDir
-      Pop $0
-    ${EndIf}
-  ${EndIf}
-  ${If} $0 == ""
-    ReadRegStr $0 HKLM "${LEGACY_INNO_KEY}" "InstallLocation"
-    ${If} $0 != ""
-      Push $0
-      Call AcceptSafeInstallDir
-      Pop $0
-    ${EndIf}
-  ${EndIf}
-  ${If} $0 == ""
-    ReadRegStr $0 HKCU "${LEGACY_INNO_KEY}" "InstallLocation"
-    ${If} $0 != ""
-      Push $0
-      Call AcceptSafeInstallDir
-      Pop $0
-    ${EndIf}
-  ${EndIf}
-  ${If} $0 == ""
-    ReadRegStr $0 HKLM "Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\BusterVPN_is1" "InstallLocation"
-    ${If} $0 != ""
-      Push $0
-      Call AcceptSafeInstallDir
-      Pop $0
-    ${EndIf}
-  ${EndIf}
+  ; Detect an existing installation across both 64-bit and 32-bit registry views safely.
+  !insertmacro _TryReadInstallLoc 64 HKLM "${UNINSTALL_REG_KEY}"
+  !insertmacro _TryReadInstallLoc 64 HKCU "${UNINSTALL_REG_KEY}"
+  !insertmacro _TryReadInstallLoc 32 HKLM "${UNINSTALL_REG_KEY}"
+  !insertmacro _TryReadInstallLoc 32 HKCU "${UNINSTALL_REG_KEY}"
+  !insertmacro _TryReadInstallLoc 64 HKLM "${LEGACY_INNO_KEY}"
+  !insertmacro _TryReadInstallLoc 64 HKCU "${LEGACY_INNO_KEY}"
+  !insertmacro _TryReadInstallLoc 32 HKLM "${LEGACY_INNO_KEY}"
+  !insertmacro _TryReadInstallLoc 64 HKLM "${LEGACY_TAURI_KEY}"
+  !insertmacro _TryReadInstallLoc 64 HKCU "${LEGACY_TAURI_KEY}"
 
   ; Fallback to UninstallString parent directory if InstallLocation was empty or rejected.
-  ${If} $0 == ""
-    ReadRegStr $0 HKCU "${UNINSTALL_REG_KEY}" "UninstallString"
-    ${If} $0 == ""
-      ReadRegStr $0 HKLM "${UNINSTALL_REG_KEY}" "UninstallString"
-    ${EndIf}
-    ${If} $0 == ""
-      ReadRegStr $0 HKLM "Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\BusterVPN" "UninstallString"
-    ${EndIf}
-    ${If} $0 == ""
-      ReadRegStr $0 HKLM "${LEGACY_INNO_KEY}" "UninstallString"
-    ${EndIf}
-    ${If} $0 == ""
-      ReadRegStr $0 HKCU "${LEGACY_INNO_KEY}" "UninstallString"
-    ${EndIf}
-    ${If} $0 != ""
-      Push $0
-      Call ParentDirFromUninstallString
-      Call AcceptSafeInstallDir
-      Pop $0
-    ${EndIf}
-  ${EndIf}
+  !insertmacro _TryReadUninstallDir 64 HKLM "${UNINSTALL_REG_KEY}"
+  !insertmacro _TryReadUninstallDir 64 HKCU "${UNINSTALL_REG_KEY}"
+  !insertmacro _TryReadUninstallDir 32 HKLM "${UNINSTALL_REG_KEY}"
+  !insertmacro _TryReadUninstallDir 64 HKLM "${LEGACY_INNO_KEY}"
+  !insertmacro _TryReadUninstallDir 32 HKLM "${LEGACY_INNO_KEY}"
+  !insertmacro _TryReadUninstallDir 64 HKCU "${LEGACY_TAURI_KEY}"
 
+  SetRegView 64
   ${If} $0 != ""
     StrCpy $PREV_INSTALL_DIR $0
     StrCpy $INSTDIR $0
@@ -467,15 +579,13 @@ Section "Main" SEC_MAIN
   nsExec::Exec 'sc.exe stop ${SERVICE_NAME}'
   Pop $0
   Sleep 1500
-  nsExec::Exec 'taskkill /F /IM ${APP_EXE} /IM buster-app.exe /IM BusterVPN.WinUI.exe /IM buster-service.exe /IM busterctl.exe /IM sing-box.exe /IM xray.exe /IM hysteria.exe /T'
+  nsExec::Exec 'taskkill /F /IM ${APP_EXE} /IM buster-app.exe /IM BusterVPN.WinUI.exe /IM buster-service.exe /IM busterctl.exe /IM RestartAgent.exe /IM sing-box.exe /IM xray.exe /IM hysteria.exe /T'
   Pop $0
   Sleep 800
 
-  ; 2. Remove stale WebView2 caches (obsolete on WinUI 3) and legacy core/temp files ONLY.
-  ; CRITICAL: Never delete %LOCALAPPDATA%\BusterVPN\ profiles.dat, subscriptions.dat, settings.json, or xray.exe.
-  RMDir /r "$LOCALAPPDATA\BusterVPN\EBWebView"
+  ; 2. Remove stale WebView2 caches and legacy obsolete core/temp files ONLY.
+  ; CRITICAL: Never delete %LOCALAPPDATA%\BusterVPN\ settings.json, profiles.dat/json, subscriptions.dat/json, *.log, logs\, or runtime\.
   RMDir /r "$LOCALAPPDATA\app.bustervpn.client\EBWebView"
-  Delete "$LOCALAPPDATA\BusterVPN\*.log"
   Delete "$LOCALAPPDATA\BusterVPN\*.tmp"
   Delete "$LOCALAPPDATA\BusterVPN\*.bak"
   Delete "$LOCALAPPDATA\BusterVPN\session.json"
@@ -493,8 +603,10 @@ Section "Main" SEC_MAIN
     Delete "$1\BusterVPN\runtime\hysteria_config.yaml"
   ${EndIf}
 
-  ; 3. Cleanly remove previous installation binaries/folders from $INSTDIR and any distinct legacy paths.
-  ; Avoid invoking unknown legacy Uninstall.exe binaries that could wipe %LOCALAPPDATA%\BusterVPN.
+  ; 3. Purge legacy v2.0.0 WinUI 3 payload left inside %LOCALAPPDATA%\BusterVPN\ (preserving user data).
+  Call CleanLegacyLocalAppData
+
+  ; 4. Cleanly remove previous installation binaries/folders from $INSTDIR and any legacy install paths.
   Push "$INSTDIR"
   Call CleanOldInstallDir
 
@@ -506,20 +618,21 @@ Section "Main" SEC_MAIN
   Push "$PROGRAMFILES64\BusterVPN"
   Call CleanOldInstallDir
 
+  Push "$PROGRAMFILES\BusterVPN"
+  Call CleanOldInstallDir
+
   Push "$LOCALAPPDATA\Programs\BusterVPN"
   Call CleanOldInstallDir
 
-  ; Remove legacy uninstall registry entries before writing fresh v2.1 metadata
-  DeleteRegKey HKLM "${LEGACY_INNO_KEY}"
-  DeleteRegKey HKCU "${LEGACY_INNO_KEY}"
-  DeleteRegKey HKLM "Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\BusterVPN_is1"
-  DeleteRegKey HKLM "Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\BusterVPN"
+  ; Remove duplicate/stale uninstall registry keys and legacy Run entry
+  !insertmacro _PurgeUninstallRegKeys
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
 
-  ; 4. Copy fresh staged v2.1 application payload (excluding debug/dev/log artifacts).
+  ; 5. Copy fresh staged v2.1 application payload (excluding debug/dev/log artifacts).
   SetOutPath "$INSTDIR"
   File /r /x *.pdb /x *.lib /x *.exp /x *.winmd /x *.iobj /x *.ipdb /x *.log "${STAGE_DIR}\*.*"
 
-  ; 5. Register (or update binPath) and start BusterVPNService cleanly.
+  ; 6. Register (or update binPath) and start BusterVPNService cleanly.
   DetailPrint "Регистрация и запуск службы ${SERVICE_NAME}..."
   ${If} ${FileExists} "$INSTDIR\busterctl.exe"
     nsExec::ExecToLog '"$INSTDIR\busterctl.exe" service install'
@@ -541,20 +654,24 @@ Section "Main" SEC_MAIN
     Pop $0
   ${EndIf}
 
-  ; 6. Remove any stale Start Menu / Desktop shortcuts (user & all-users) and create fresh shortcuts.
-  SetShellVarContext current
-  Delete "$DESKTOP\${APP_NAME}.lnk"
-  RMDir /r "$SMPROGRAMS\${APP_NAME}"
+  ; If autostart Task Scheduler task already exists, update its target to the new $INSTDIR\BusterVPN.exe.
+  nsExec::Exec 'schtasks.exe /Query /TN "${APP_NAME}"'
+  Pop $0
+  ${If} $0 == 0
+    nsExec::Exec 'schtasks.exe /Create /TN "${APP_NAME}" /TR "\"$INSTDIR\${APP_EXE}\" --minimized" /SC ONLOGON /RL HIGHEST /F'
+    Pop $0
+  ${EndIf}
+
+  ; 7. Remove all stale Start Menu / Desktop shortcuts across BOTH user & all-users contexts,
+  ;    then create a SINGLE flat Start Menu shortcut and Desktop shortcut with explicit icon index 0.
+  !insertmacro _CleanAllShortcuts
   SetShellVarContext all
-  Delete "$DESKTOP\${APP_NAME}.lnk"
-  RMDir /r "$SMPROGRAMS\${APP_NAME}"
-  CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
   CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 
-  ; 7. Write uninstaller and Add/Remove Programs metadata.
+  ; 8. Write uninstaller and canonical 64-bit Add/Remove Programs metadata.
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  SetRegView 64
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "Publisher" "${APP_PUBLISHER}"
@@ -564,7 +681,9 @@ Section "Main" SEC_MAIN
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoRepair" 1
-  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"
+
+  ; 9. Refresh Windows shell icon cache so crisp v2.1 icons appear immediately.
+  !insertmacro _RefreshShellIconCache
 SectionEnd
 
 Section "Uninstall"
@@ -584,26 +703,24 @@ Section "Uninstall"
     nsExec::Exec 'sc.exe delete ${SERVICE_NAME}'
     Pop $0
   ${EndIf}
-  nsExec::Exec 'taskkill /F /IM ${APP_EXE} /IM buster-app.exe /IM buster-service.exe /IM busterctl.exe /IM sing-box.exe /IM xray.exe /IM hysteria.exe /T'
+  nsExec::Exec 'taskkill /F /IM ${APP_EXE} /IM buster-app.exe /IM BusterVPN.WinUI.exe /IM buster-service.exe /IM busterctl.exe /IM RestartAgent.exe /IM sing-box.exe /IM xray.exe /IM hysteria.exe /T'
   Pop $0
   Sleep 500
 
-  ; Remove shortcuts (both current user and all users)
-  SetShellVarContext current
-  Delete "$DESKTOP\${APP_NAME}.lnk"
-  RMDir /r "$SMPROGRAMS\${APP_NAME}"
-  SetShellVarContext all
-  Delete "$DESKTOP\${APP_NAME}.lnk"
-  RMDir /r "$SMPROGRAMS\${APP_NAME}"
+  ; Remove shortcuts across both current and all-users contexts
+  !insertmacro _CleanAllShortcuts
 
-  ; Remove uninstall registry entries
-  DeleteRegKey HKLM "${UNINSTALL_REG_KEY}"
-  DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"
-  DeleteRegKey HKLM "Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\BusterVPN"
+  ; Remove uninstall registry entries, legacy Run entry, and autostart task
+  !insertmacro _PurgeUninstallRegKeys
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
+  nsExec::Exec 'schtasks.exe /Delete /TN "${APP_NAME}" /F'
+  Pop $0
 
   ; Remove installed files and directory (preserving %LOCALAPPDATA%\BusterVPN\ profiles/subscriptions/settings)
   RMDir /r "$INSTDIR\assets"
   RMDir /r "$INSTDIR\cores"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR"
+
+  !insertmacro _RefreshShellIconCache
 SectionEnd
