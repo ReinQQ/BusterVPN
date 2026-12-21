@@ -1,14 +1,28 @@
 #include "pch.h"
 #include "App.xaml.h"
 #include "MainWindow.xaml.h"
+#include "SingleInstanceGuard.h"
 #include "StartupLog.h"
 
+#include <atomic>
 #include <exception>
 
 using namespace winrt;
 using namespace Microsoft::UI::Xaml;
 
+namespace {
+std::atomic<::BusterVPN::SingleInstanceGuard*> g_singleInstanceGuard{ nullptr };
+}
+
 namespace winrt::BusterVPN::implementation {
+
+void App::SetSingleInstanceGuard(::BusterVPN::SingleInstanceGuard* guard) noexcept {
+    g_singleInstanceGuard.store(guard, std::memory_order_release);
+}
+
+::BusterVPN::SingleInstanceGuard* App::GetSingleInstanceGuard() noexcept {
+    return g_singleInstanceGuard.load(std::memory_order_acquire);
+}
 
 App::App() {
     ::BusterVPN::StartupLog::Info("App::ctor start");
@@ -58,6 +72,20 @@ void App::OnLaunched(LaunchActivatedEventArgs const&) {
 } // namespace winrt::BusterVPN::implementation
 
 int __stdcall wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    ::BusterVPN::SingleInstanceGuard singleInstanceGuard;
+    if (!singleInstanceGuard.TryAcquirePrimary(GetCommandLineW())) {
+        return 0;
+    }
+
+    struct GuardPtrReset {
+        explicit GuardPtrReset(::BusterVPN::SingleInstanceGuard* guard) noexcept {
+            ::winrt::BusterVPN::implementation::App::SetSingleInstanceGuard(guard);
+        }
+        ~GuardPtrReset() {
+            ::winrt::BusterVPN::implementation::App::SetSingleInstanceGuard(nullptr);
+        }
+    } guardPtrReset(&singleInstanceGuard);
+
     ::BusterVPN::StartupLog::Reset();
     try {
         ::BusterVPN::StartupLog::Info("wWinMain::init_apartment");

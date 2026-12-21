@@ -1,8 +1,10 @@
 #include "pch.h"
 #include "MainWindow.xaml.h"
+#include "App.xaml.h"
 #include "AppIconHelper.h"
 #include "FfiBridge.h"
 #include "MotionHelper.h"
+#include "SingleInstanceGuard.h"
 #include "StartupLog.h"
 #include "WindowPositioner.h"
 
@@ -505,7 +507,7 @@ MainWindow::MainWindow() {
             if (auto self = weak.get()) {
                 self->easterEggResetTimer_.Stop();
                 self->easterEggClicks_ = 0;
-                self->VersionBadgeText().Text(L"v2.0.0");
+                self->VersionBadgeText().Text(L"v2.1");
                 self->VersionBadgeBorder().BorderBrush(ThemeBrush(L"BusterSubtleBorderBrush"));
                 self->VersionBadgeText().Foreground(ThemeBrush(L"BusterTextSecondaryBrush"));
             }
@@ -745,6 +747,16 @@ MainWindow::MainWindow() {
         trayAndHotkey_.SetLanguage(CurrentLang() == ::BusterVPN::AppLang::En);
         trayAndHotkey_.Initialize(std::move(trayCallbacks));
 
+        if (auto* guard = App::GetSingleInstanceGuard()) {
+            guard->StartActivationListener([weak, queue]() {
+                queue.TryEnqueue([weak]() {
+                    if (auto self = weak.get()) {
+                        self->RestoreAndFocusWindow();
+                    }
+                });
+            });
+        }
+
         if (appWin) {
             appWin.Changed([weak](
                 winrt::Microsoft::UI::Windowing::AppWindow const& sender,
@@ -803,6 +815,9 @@ MainWindow::MainWindow() {
             FlagBitmapCache().clear();
             ponyCompanion_.Stop();
             backdropHelper_.Detach();
+            if (auto* guard = App::GetSingleInstanceGuard()) {
+                guard->StopActivationListener();
+            }
             trayAndHotkey_.Shutdown();
             ::BusterVPN::WindowPositioner::RemoveMinSizeSubclass(hwnd_);
         });
@@ -836,6 +851,9 @@ MainWindow::~MainWindow() {
     FlagBitmapCache().clear();
     ponyCompanion_.Stop();
     backdropHelper_.Detach();
+    if (auto* guard = App::GetSingleInstanceGuard()) {
+        guard->StopActivationListener();
+    }
     trayAndHotkey_.Shutdown();
     ::BusterVPN::WindowPositioner::RemoveMinSizeSubclass(hwnd_);
 }
@@ -1832,7 +1850,7 @@ void MainWindow::OnBrandLogoClicked(IInspectable const&, PointerRoutedEventArgs 
         if (easterEggResetTimer_) {
             easterEggResetTimer_.Stop();
         }
-        VersionBadgeText().Text(L"v2.0.0");
+        VersionBadgeText().Text(L"v2.1");
         VersionBadgeBorder().BorderBrush(ThemeBrush(L"BusterSubtleBorderBrush"));
         VersionBadgeText().Foreground(ThemeBrush(L"BusterTextSecondaryBrush"));
         ::BusterVPN::MotionHelper::PlayCounterPillPop(VersionBadgeBorder());
@@ -2095,6 +2113,10 @@ void MainWindow::HideToTray() {
 }
 
 void MainWindow::RestoreAndFocusWindow() {
+    if (explicitQuitRequested_) {
+        return;
+    }
+    const bool wasHidden = windowHidden_;
     windowHidden_ = false;
     windowMinimized_ = false;
     if (auto appWin = AppWindow()) {
@@ -2103,12 +2125,22 @@ void MainWindow::RestoreAndFocusWindow() {
                 presenter.Restore();
             }
         }
-        appWin.Show();
+        if (wasHidden || !appWin.IsVisible()) {
+            appWin.Show();
+        }
     }
-    if (hwnd_ != nullptr && IsIconic(hwnd_) != FALSE) {
-        ShowWindow(hwnd_, SW_RESTORE);
+    if (hwnd_ != nullptr && IsWindow(hwnd_) != FALSE) {
+        ShowWindow(hwnd_, IsIconic(hwnd_) != FALSE ? SW_RESTORE : SW_SHOW);
     }
     Activate();
+    if (hwnd_ != nullptr && IsWindow(hwnd_) != FALSE) {
+        SetForegroundWindow(hwnd_);
+        if (GetForegroundWindow() != hwnd_) {
+            SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetForegroundWindow(hwnd_);
+        }
+    }
     UpdateTitleBarChrome();
     SyncAllSlidingPills(true);
     ponyCompanion_.SetPaused(false);
@@ -4308,7 +4340,7 @@ void MainWindow::OnCheckUpdateClicked(IInspectable const&, RoutedEventArgs const
                 }
                 const auto data = env.GetNamedObject(L"data");
                 const bool avail = data.GetNamedBoolean(L"update_available", false);
-                const std::string latest = ToUtf8(data.GetNamedString(L"latest_version", L"2.0.0"));
+                const std::string latest = ToUtf8(data.GetNamedString(L"latest_version", L"2.1"));
                 if (avail) {
                     self->UpdateStatusText().Text(ToHString((en ? "New version available: v" : "Доступна новая версия: v") + latest));
                     self->DownloadUpdateButton().Visibility(Visibility::Visible);
@@ -4630,6 +4662,9 @@ void MainWindow::PerformExplicitQuit() {
     if (ipRefreshTimer_) ipRefreshTimer_.Stop();
     StopRepeatingAnimations();
     ponyCompanion_.Stop();
+    if (auto* guard = App::GetSingleInstanceGuard()) {
+        guard->StopActivationListener();
+    }
     HideToTray();
 
     auto weak = get_weak();

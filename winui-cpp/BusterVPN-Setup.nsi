@@ -1,5 +1,5 @@
-; Standalone NSIS installer for BusterVPN v2.0.0 (native WinUI 3 client).
-; Expects staged files in STAGE_DIR (default: $%TEMP%\BusterVPN-v2.0.0-stage).
+; Standalone NSIS installer for BusterVPN v2.1 (native WinUI 3 client).
+; Expects staged files in STAGE_DIR (default: $%TEMP%\BusterVPN-v2.1-stage).
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -10,10 +10,13 @@ SetCompressorDictSize 32
 !include "x64.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.0.0"
+  !define APP_VERSION "2.1"
+!endif
+!ifndef VI_PRODUCT_VERSION
+  !define VI_PRODUCT_VERSION "2.1.0.0"
 !endif
 !ifndef STAGE_DIR
-  !define STAGE_DIR "$%TEMP%\BusterVPN-v2.0.0-stage"
+  !define STAGE_DIR "$%TEMP%\BusterVPN-v2.1-stage"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\BusterVPN_Setup_v${APP_VERSION}.exe"
@@ -56,7 +59,7 @@ ShowUnInstDetails show
 !insertmacro MUI_LANGUAGE "English"
 
 ; Version metadata
-VIProductVersion "${APP_VERSION}.0"
+VIProductVersion "${VI_PRODUCT_VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "${APP_NAME} Setup"

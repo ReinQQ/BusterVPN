@@ -92,6 +92,7 @@
     <ClInclude Include="MotionHelper.h" />
     <ClInclude Include="PipeClient.h" />
     <ClInclude Include="PonyCompanion.h" />
+    <ClInclude Include="SingleInstanceGuard.h" />
     <ClInclude Include="StartupLog.h" />
     <ClInclude Include="SystemMetrics.h" />
     <ClInclude Include="ThemeManager.h" />
@@ -129,6 +130,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="PipeClient.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="SingleInstanceGuard.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="StartupLog.cpp">

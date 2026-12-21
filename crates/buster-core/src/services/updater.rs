@@ -10,7 +10,7 @@ use tracing::{info, warn};
 
 pub const PRIMARY_MANIFEST_URL: &str = "https://vpn.buster.gripe/updates/manifest.json";
 pub const FALLBACK_MANIFEST_URL: &str = "https://buster.gripe/updates/manifest.json";
-pub const CURRENT_VERSION: &str = "2.0.0";
+pub const CURRENT_VERSION: &str = "2.1";
 
 pub const CORE_COMPONENTS: &[&str] = &[
     "sing-box.exe",
@@ -95,7 +95,7 @@ impl UpdaterService {
             .no_deflate()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
-            .user_agent("BusterVPN-Updater/2.0.0");
+            .user_agent("BusterVPN-Updater/2.1");
 
         if no_proxy {
             builder = builder.no_proxy();
@@ -275,7 +275,7 @@ impl UpdaterService {
             };
 
             // Only enforce remote manifest hashes when the remote manifest is for the current or newer version;
-            // an older published manifest (e.g. 1.6.1 vs local 2.0.0) must never flag newer bundled SRS files as outdated.
+            // an older published manifest (e.g. 1.6.1 vs local 2.1) must never flag newer bundled SRS files as outdated.
             let expected_hash = if manifest_is_current_or_newer {
                 manifest
                     .as_ref()
@@ -704,16 +704,18 @@ mod tests {
 
     #[test]
     fn test_current_version() {
-        assert_eq!(CURRENT_VERSION, "2.0.0");
-        assert_eq!(parse_version_tuple(CURRENT_VERSION), Some((2, 0, 0)));
+        assert_eq!(CURRENT_VERSION, "2.1");
+        assert_eq!(parse_version_tuple(CURRENT_VERSION), Some((2, 1, 0)));
     }
 
     #[test]
     fn test_manifest_endpoints() {
         assert_eq!(PRIMARY_MANIFEST_URL, "https://vpn.buster.gripe/updates/manifest.json");
         assert_eq!(FALLBACK_MANIFEST_URL, "https://buster.gripe/updates/manifest.json");
+        assert!(parse_version_tuple("2.1") > parse_version_tuple("2.0.0"));
+        assert_eq!(parse_version_tuple("2.1"), parse_version_tuple("2.1.0"));
+        assert!(parse_version_tuple("2.1.1") > parse_version_tuple(CURRENT_VERSION));
         assert!(parse_version_tuple("2.0.0") > parse_version_tuple("1.6.1"));
-        assert!(parse_version_tuple("2.0.1") > parse_version_tuple(CURRENT_VERSION));
     }
 
     #[test]

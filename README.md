@@ -2,7 +2,7 @@
 
 # BusterVPN
 
-![Version](https://img.shields.io/badge/version-2.0.0-blue)
+![Version](https://img.shields.io/badge/version-2.1-blue)
 ![Rust](https://img.shields.io/badge/Rust-2021%20Edition-orange?logo=rust)
 ![WinUI 3](https://img.shields.io/badge/WinUI%203-C%2B%2B%2FWinRT-0078D4?logo=windows)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%201809%2B%20%2F%2011%20(x64)-0078D6?logo=windows)
@@ -13,7 +13,7 @@ Built with C++/WinRT (Windows App SDK 1.6), a panic-safe Rust FFI bridge (`buste
 
 </div>
 
-## Architecture Overview (v2.0.0)
+## Architecture Overview (v2.1)
 
 BusterVPN decouples user-session UI and WinINET proxy operations from privileged adapter, routing, and firewall management:
 
