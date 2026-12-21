@@ -27,7 +27,7 @@ use buster_core::parsing::parse_share_link;
 use buster_core::search::{
     apply_routing_preset, fuzzy_search_profiles, select_smart_connect_profile, RoutingPreset,
 };
-use buster_core::services::updater::generate_transition_update_bat;
+use buster_core::services::updater::{extract_update_zip, generate_transition_update_bat};
 use buster_core::services::{IpInfoService, LatencyService, SubscriptionService, UpdaterService};
 use buster_windows::ipc::ConnectTunnelParams;
 use buster_windows::proxy::SystemProxySettings;
@@ -722,6 +722,25 @@ pub extern "C" fn buster_maintenance_action_json(action: *const c_char) -> *mut 
 }
 
 #[no_mangle]
+pub extern "C" fn buster_extract_update_json(
+    zip_path: *const c_char,
+    staging_dir: *const c_char,
+) -> *mut c_char {
+    ffi_json_call(|| {
+        let zip_str = read_c_str(zip_path, "zip_path")?;
+        let staging_str = read_c_str(staging_dir, "staging_dir")?;
+        if zip_str.trim().is_empty() || staging_str.trim().is_empty() {
+            return Err("zip_path and staging_dir cannot be empty".to_string());
+        }
+        let effective = extract_update_zip(Path::new(zip_str.trim()), Path::new(staging_str.trim()))
+            .map_err(|e| format!("{:#}", e))?;
+        Ok(json!({
+            "staging_dir": effective.to_string_lossy().to_string(),
+        }))
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn buster_prepare_transition_update_json(
     staging_dir: *const c_char,
     target_dir: *const c_char,
@@ -1251,6 +1270,7 @@ mod tests {
                 false,
             )),
             take_ffi_json(buster_download_update_json(std::ptr::null())),
+            take_ffi_json(buster_extract_update_json(std::ptr::null(), std::ptr::null())),
             take_ffi_json(buster_verify_cores_json(std::ptr::null())),
             take_ffi_json(buster_update_cores_json(std::ptr::null())),
             take_ffi_json(buster_fuzzy_search_profiles(std::ptr::null())),
@@ -1532,6 +1552,7 @@ mod tests {
             "buster_wininet_proxy_disable",
             "buster_check_update_json",
             "buster_download_update_json",
+            "buster_extract_update_json",
             "buster_verify_cores_json",
             "buster_update_cores_json",
             "buster_fetch_ip_info_json",

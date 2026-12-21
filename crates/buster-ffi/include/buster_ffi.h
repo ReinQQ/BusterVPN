@@ -159,6 +159,12 @@ BUSTER_FFI_API char* buster_check_conflicts_json(bool tunnel_active);
 BUSTER_FFI_API char* buster_maintenance_action_json(const char* action);
 
 /**
+ * Safely validates and extracts an update ZIP into `staging_dir` using built-in Windows `tar.exe`.
+ * Returns JSON containing the effective `staging_dir`. Caller must free with `buster_free_string`.
+ */
+BUSTER_FFI_API char* buster_extract_update_json(const char* zip_path, const char* staging_dir);
+
+/**
  * Generates and writes a safe transition `update.bat` next to `staging_dir` for 1.6.1 -> 2.0.0+ upgrades.
  * Caller must free returned string with `buster_free_string`.
  */

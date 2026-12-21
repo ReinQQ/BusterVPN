@@ -554,7 +554,9 @@ impl UpdaterService {
         hasher.update(&bytes);
         let downloaded_hash = format!("{:x}", hasher.finalize());
 
+        let zip_path = target_dir.join("update.zip");
         if !downloaded_hash.eq_ignore_ascii_case(&expected_sha256) {
+            let _ = std::fs::remove_file(&zip_path);
             bail!(
                 "SHA-256 mismatch for update ZIP: expected {}, got {}",
                 expected_sha256,
@@ -562,9 +564,17 @@ impl UpdaterService {
             );
         }
 
-        let zip_path = target_dir.join("update.zip");
-        std::fs::write(&zip_path, &bytes)
-            .with_context(|| format!("Failed to write update package to {:?}", zip_path))?;
+        let tmp_zip_path = target_dir.join("update.zip.tmp");
+        std::fs::write(&tmp_zip_path, &bytes)
+            .with_context(|| format!("Failed to write temp update package to {:?}", tmp_zip_path))?;
+        if let Err(e) = std::fs::remove_file(&zip_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                let _ = std::fs::remove_file(&tmp_zip_path);
+                return Err(e).with_context(|| format!("Failed to replace existing {:?}", zip_path));
+            }
+        }
+        std::fs::rename(&tmp_zip_path, &zip_path)
+            .with_context(|| format!("Failed to finalize update package at {:?}", zip_path))?;
 
         Ok(DownloadedUpdateInfo {
             version: manifest.version,
@@ -575,11 +585,140 @@ impl UpdaterService {
     }
 }
 
+fn validate_archive_entry_path(entry: &str) -> Result<()> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        bail!("Unsafe absolute path in update archive: {}", trimmed);
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        bail!("Unsafe drive-qualified path in update archive: {}", trimmed);
+    }
+    for segment in trimmed.split(['/', '\\']) {
+        if segment == ".." {
+            bail!("Unsafe path traversal in update archive: {}", trimmed);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_tar_executable() -> PathBuf {
+    if let Ok(sys_root) = std::env::var("SystemRoot") {
+        let candidate = PathBuf::from(sys_root).join("System32").join("tar.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("tar.exe")
+}
+
+/// Extracts an update ZIP archive into a clean `staging_dir` using built-in Windows `tar.exe`.
+///
+/// Validates archive entries against zip-slip/absolute paths before extraction, strips any
+/// accidental user-data files at the staging root, and returns the effective staging root
+/// containing `BusterVPN.exe` or `buster-app.exe`.
+pub fn extract_update_zip(zip_path: &Path, staging_dir: &Path) -> Result<PathBuf> {
+    if !zip_path.is_file() {
+        bail!("Update archive not found: {:?}", zip_path);
+    }
+
+    if staging_dir.exists() {
+        std::fs::remove_dir_all(staging_dir)
+            .with_context(|| format!("Failed to clean stale staging dir {:?}", staging_dir))?;
+    }
+    std::fs::create_dir_all(staging_dir)
+        .with_context(|| format!("Failed to create staging dir {:?}", staging_dir))?;
+
+    let tar_exe = resolve_tar_executable();
+    let mut list_cmd = std::process::Command::new(&tar_exe);
+    list_cmd.arg("-tf").arg(zip_path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        list_cmd.creation_flags(0x0800_0000);
+    }
+    let list_out = list_cmd
+        .output()
+        .with_context(|| format!("Failed to inspect update archive with {:?}", tar_exe))?;
+    if !list_out.status.success() {
+        let stderr = String::from_utf8_lossy(&list_out.stderr);
+        let _ = std::fs::remove_dir_all(staging_dir);
+        bail!("Failed to read update archive: {}", stderr.trim());
+    }
+
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    let mut entry_count = 0usize;
+    for line in listing.lines() {
+        if !line.trim().is_empty() {
+            if let Err(e) = validate_archive_entry_path(line) {
+                let _ = std::fs::remove_dir_all(staging_dir);
+                return Err(e);
+            }
+            entry_count += 1;
+        }
+    }
+    if entry_count == 0 {
+        let _ = std::fs::remove_dir_all(staging_dir);
+        bail!("Update archive is empty: {:?}", zip_path);
+    }
+
+    let mut extract_cmd = std::process::Command::new(&tar_exe);
+    extract_cmd
+        .arg("-xf")
+        .arg(zip_path)
+        .arg("-C")
+        .arg(staging_dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        extract_cmd.creation_flags(0x0800_0000);
+    }
+    let extract_out = extract_cmd
+        .output()
+        .with_context(|| format!("Failed to extract update archive with {:?}", tar_exe))?;
+    if !extract_out.status.success() {
+        let stderr = String::from_utf8_lossy(&extract_out.stderr);
+        let _ = std::fs::remove_dir_all(staging_dir);
+        bail!("Failed to extract update archive: {}", stderr.trim());
+    }
+
+    let effective_root = if staging_dir.join("BusterVPN.exe").is_file()
+        || staging_dir.join("buster-app.exe").is_file()
+    {
+        staging_dir.to_path_buf()
+    } else {
+        let subdirs: Vec<PathBuf> = std::fs::read_dir(staging_dir)
+            .with_context(|| format!("Failed to inspect staging dir {:?}", staging_dir))?
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        if subdirs.len() == 1
+            && (subdirs[0].join("BusterVPN.exe").is_file()
+                || subdirs[0].join("buster-app.exe").is_file())
+        {
+            subdirs[0].clone()
+        } else {
+            let _ = std::fs::remove_dir_all(staging_dir);
+            bail!("Update archive does not contain BusterVPN.exe or buster-app.exe");
+        }
+    };
+
+    // Never allow an update archive to overwrite local user data if accidentally bundled.
+    for protected in ["settings.json", "profiles.dat", "subscriptions.dat"] {
+        let _ = std::fs::remove_file(effective_root.join(protected));
+    }
+
+    Ok(effective_root)
+}
+
 /// Generates the safe transition `update.bat` script for `1.6.1 -> 2.0.0+` upgrades.
 ///
 /// Safety guarantees:
 /// - Waits cleanly for the parent PID before falling back to `taskkill /F`.
-/// - Stops `BusterVPNService` and waits for it to stop before replacing files, then restarts it.
+/// - Stops `BusterVPNService` only when `buster-service.exe` is staged, waits for it to stop, then restarts it.
 /// - Preserves `buster-app.exe` entry-point compatibility alongside `BusterVPN.exe`.
 /// - Aborts cleanup if `xcopy` fails (`errorlevel 1`).
 /// - Never touches `profiles.dat`, `subscriptions.dat`, `settings.json`, or `xray.exe`.
@@ -597,31 +736,46 @@ rd /s /q \"%LOCALAPPDATA%\\app.bustervpn.client\\EBWebView\" >nul 2>&1\r\n"
         ""
     };
 
+    let update_root = staging_dir
+        .parent()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("BusterVPN_Update"))
+        })
+        .unwrap_or(staging_dir);
+
     format!(
         "@echo off\r\n\
+chcp 65001 >nul\r\n\
 setlocal enabledelayedexpansion\r\n\
 set \"PARENT_PID=%~1\"\r\n\
 if \"%PARENT_PID%\"==\"\" set \"PARENT_PID={pid}\"\r\n\
-for /L %%i in (1,1,10) do (\r\n\
-    tasklist /FI \"PID eq %PARENT_PID%\" /NH 2>nul | findstr /C:\"%PARENT_PID%\" >nul\r\n\
+set \"SVC_STOPPED=0\"\r\n\
+for /L %%i in (1,1,15) do (\r\n\
+    tasklist /FI \"PID eq %PARENT_PID%\" /FO CSV /NH 2>nul | findstr /C:\",\\\"%PARENT_PID%\\\",\" >nul\r\n\
     if errorlevel 1 goto :pid_exited\r\n\
     timeout /t 1 /nobreak >nul\r\n\
 )\r\n\
 taskkill /F /PID %PARENT_PID% >nul 2>&1\r\n\
+timeout /t 1 /nobreak >nul\r\n\
 :pid_exited\r\n\
-sc.exe query BusterVPNService >nul 2>&1\r\n\
-if not errorlevel 1 (\r\n\
-    sc.exe stop BusterVPNService >nul 2>&1\r\n\
-    for /L %%i in (1,1,10) do (\r\n\
-        sc.exe query BusterVPNService 2>nul | findstr /C:\"STOPPED\" >nul\r\n\
-        if not errorlevel 1 goto :svc_stopped\r\n\
-        timeout /t 1 /nobreak >nul\r\n\
+if exist \"{staging}\\buster-service.exe\" (\r\n\
+    sc.exe query BusterVPNService >nul 2>&1\r\n\
+    if not errorlevel 1 (\r\n\
+        set \"SVC_STOPPED=1\"\r\n\
+        sc.exe stop BusterVPNService >nul 2>&1\r\n\
+        for /L %%i in (1,1,10) do (\r\n\
+            sc.exe query BusterVPNService 2>nul | findstr /C:\"STOPPED\" >nul\r\n\
+            if not errorlevel 1 goto :svc_stopped\r\n\
+            timeout /t 1 /nobreak >nul\r\n\
+        )\r\n\
     )\r\n\
 )\r\n\
 :svc_stopped\r\n\
-xcopy /y /e /i \"{staging}\\*\" \"{target}\\\" >nul\r\n\
+xcopy /y /e /i /q \"{staging}\\*\" \"{target}\\\" >nul\r\n\
 if errorlevel 1 (\r\n\
-    sc.exe start BusterVPNService >nul 2>&1\r\n\
+    if \"%SVC_STOPPED%\"==\"1\" sc.exe start BusterVPNService >nul 2>&1\r\n\
     exit /b 1\r\n\
 )\r\n\
 if exist \"{target}\\BusterVPN.exe\" if not exist \"{staging}\\buster-app.exe\" (\r\n\
@@ -630,26 +784,28 @@ if exist \"{target}\\BusterVPN.exe\" if not exist \"{staging}\\buster-app.exe\" 
 if exist \"{target}\\buster-app.exe\" if not exist \"{target}\\BusterVPN.exe\" (\r\n\
     copy /y \"{target}\\buster-app.exe\" \"{target}\\BusterVPN.exe\" >nul 2>&1\r\n\
 )\r\n\
-sc.exe start BusterVPNService >nul 2>&1\r\n\
+if \"%SVC_STOPPED%\"==\"1\" sc.exe start BusterVPNService >nul 2>&1\r\n\
 del /f /q \"{target}\\cores\\hysteria.exe\" \"{target}\\cores\\geoip.dat\" \"{target}\\cores\\geosite.dat\" \"{target}\\cores\\hysteria_config.yaml\" >nul 2>&1\r\n\
 del /f /q \"%LOCALAPPDATA%\\BusterVPN\\runtime\\hysteria.exe\" \"%LOCALAPPDATA%\\BusterVPN\\runtime\\geoip.dat\" \"%LOCALAPPDATA%\\BusterVPN\\runtime\\geosite.dat\" \"%LOCALAPPDATA%\\BusterVPN\\runtime\\hysteria_config.yaml\" >nul 2>&1\r\n\
 del /f /q \"%PROGRAMDATA%\\BusterVPN\\runtime\\hysteria.exe\" \"%PROGRAMDATA%\\BusterVPN\\runtime\\geoip.dat\" \"%PROGRAMDATA%\\BusterVPN\\runtime\\geosite.dat\" \"%PROGRAMDATA%\\BusterVPN\\runtime\\hysteria_config.yaml\" >nul 2>&1\r\n\
 {webview}\
 if exist \"{exe}\" (\r\n\
-    start \"\" \"{exe}\"\r\n\
+    start \"\" /D \"{target}\" \"{exe}\"\r\n\
 ) else if exist \"{target}\\BusterVPN.exe\" (\r\n\
-    start \"\" \"{target}\\BusterVPN.exe\"\r\n\
+    start \"\" /D \"{target}\" \"{target}\\BusterVPN.exe\"\r\n\
 ) else (\r\n\
-    start \"\" \"{target}\\buster-app.exe\"\r\n\
+    start \"\" /D \"{target}\" \"{target}\\buster-app.exe\"\r\n\
 )\r\n\
 rd /s /q \"{staging}\" >nul 2>&1\r\n\
-rd /s /q \"%TEMP%\\BusterVPN_Update\" >nul 2>&1\r\n\
-del \"%~f0\" >nul 2>&1\r\n",
+rd /s /q \"{update_root}\\staging\" >nul 2>&1\r\n\
+del /f /q \"{update_root}\\update.zip\" >nul 2>&1\r\n\
+(goto) 2>nul & del /f /q \"%~f0\" >nul 2>&1 & rd /s /q \"{update_root}\" >nul 2>&1\r\n",
         pid = parent_pid,
         staging = staging_dir.display(),
         target = target_dir.display(),
         exe = launch_exe.display(),
         webview = webview_cleanup,
+        update_root = update_root.display(),
     )
 }
 
@@ -715,22 +871,41 @@ mod tests {
         assert!(parse_version_tuple("2.1") > parse_version_tuple("2.0.0"));
         assert_eq!(parse_version_tuple("2.1"), parse_version_tuple("2.1.0"));
         assert!(parse_version_tuple("2.1.1") > parse_version_tuple(CURRENT_VERSION));
+        assert!(parse_version_tuple("2.2") > parse_version_tuple(CURRENT_VERSION));
         assert!(parse_version_tuple("2.0.0") > parse_version_tuple("1.6.1"));
+    }
+
+    #[test]
+    fn test_validate_archive_entry_path() {
+        assert!(validate_archive_entry_path("BusterVPN.exe").is_ok());
+        assert!(validate_archive_entry_path("cores/sing-box.exe").is_ok());
+        assert!(validate_archive_entry_path("assets/icons/buster.ico").is_ok());
+        assert!(validate_archive_entry_path("../evil.exe").is_err());
+        assert!(validate_archive_entry_path("sub/../../evil.exe").is_err());
+        assert!(validate_archive_entry_path(r"sub\..\..\evil.exe").is_err());
+        assert!(validate_archive_entry_path("/etc/passwd").is_err());
+        assert!(validate_archive_entry_path(r"\Windows\System32\cmd.exe").is_err());
+        assert!(validate_archive_entry_path(r"C:\Temp\evil.exe").is_err());
     }
 
     #[test]
     fn test_transition_update_bat_safety_invariants() {
         let bat = generate_transition_update_bat(
             4242,
-            Path::new(r"C:\Temp\staging"),
+            Path::new(r"C:\Users\Test User\AppData\Local\Temp\BusterVPN_Update\staging"),
             Path::new(r"C:\Program Files\BusterVPN"),
-            Path::new(r"C:\Program Files\BusterVPN\buster-app.exe"),
+            Path::new(r"C:\Program Files\BusterVPN\BusterVPN.exe"),
             true,
         );
+        assert!(bat.contains("chcp 65001 >nul"));
+        assert!(bat.contains("if exist \"C:\\Users\\Test User\\AppData\\Local\\Temp\\BusterVPN_Update\\staging\\buster-service.exe\""));
         assert!(bat.contains("sc.exe stop BusterVPNService"));
         assert!(bat.contains("sc.exe start BusterVPNService"));
         assert!(bat.contains("tasklist /FI \"PID eq %PARENT_PID%\""));
         assert!(bat.contains("if errorlevel 1"));
+        assert!(bat.contains("xcopy /y /e /i /q"));
+        assert!(bat.contains("start \"\" /D \"C:\\Program Files\\BusterVPN\" \"C:\\Program Files\\BusterVPN\\BusterVPN.exe\""));
+        assert!(bat.contains("BusterVPN_Update\\update.zip"));
         assert!(bat.contains("buster-app.exe"));
         assert!(bat.contains("hysteria.exe"));
         assert!(bat.contains("EBWebView"));
@@ -738,6 +913,42 @@ mod tests {
         assert!(!bat.contains("subscriptions.dat"));
         assert!(!bat.contains("settings.json"));
         assert!(!bat.contains("xray.exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_extract_update_zip_strips_user_data_and_finds_exe() {
+        let base = std::env::temp_dir().join(format!("buster_upd_test_{}", std::process::id()));
+        let src = base.join("src");
+        let staging = base.join("staging");
+        let zip_path = base.join("update.zip");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(src.join("cores")).expect("create src cores");
+        std::fs::write(src.join("BusterVPN.exe"), b"MZ-FAKE-EXE").expect("write exe");
+        std::fs::write(src.join("settings.json"), b"{\"bad\":true}").expect("write settings");
+        std::fs::write(src.join("profiles.dat"), b"bad").expect("write profiles");
+        std::fs::write(src.join("subscriptions.dat"), b"bad").expect("write subs");
+        std::fs::write(src.join("cores").join("sing-box.exe"), b"SB").expect("write core");
+
+        let tar_exe = resolve_tar_executable();
+        let status = std::process::Command::new(&tar_exe)
+            .args(["-a", "-cf"])
+            .arg(&zip_path)
+            .arg("-C")
+            .arg(&src)
+            .arg(".")
+            .status()
+            .expect("create zip via bsdtar");
+        assert!(status.success(), "bsdtar zip creation failed");
+
+        let eff = extract_update_zip(&zip_path, &staging).expect("extract_update_zip");
+        assert!(eff.join("BusterVPN.exe").is_file());
+        assert!(eff.join("cores").join("sing-box.exe").is_file());
+        assert!(!eff.join("settings.json").exists(), "settings.json must be stripped");
+        assert!(!eff.join("profiles.dat").exists(), "profiles.dat must be stripped");
+        assert!(!eff.join("subscriptions.dat").exists(), "subscriptions.dat must be stripped");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

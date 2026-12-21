@@ -63,6 +63,7 @@ public:
     static int32_t DisableWinInetProxy();
     static std::string CheckUpdateJson();
     static std::string DownloadUpdateJson(const std::string& targetDir);
+    static std::string ExtractUpdateJson(const std::string& zipPath, const std::string& stagingDir);
     static std::string VerifyCoresJson(const std::string& coresDir);
     static std::string UpdateCoresJson(const std::string& coresDir);
     static std::string FetchIpInfoJson(uint16_t httpPort);

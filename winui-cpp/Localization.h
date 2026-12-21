@@ -102,9 +102,15 @@ struct UiStrings {
     const wchar_t* secUpdates;
     const wchar_t* checkUpdatesBtn;
     const wchar_t* downloadUpdateBtn;
+    const wchar_t* applyUpdateBtn;
     const wchar_t* updateDefaultStatus;
     const wchar_t* checkingUpdatesStatus;
     const wchar_t* downloadingUpdateStatus;
+    const wchar_t* extractingUpdateStatus;
+    const wchar_t* preparingUpdateStatus;
+    const wchar_t* restartingUpdateStatus;
+    const wchar_t* updateBannerBtn;
+    const wchar_t* updateAvailablePrefix;
     const wchar_t* coresHeader;
     const wchar_t* verifyCoresBtn;
     const wchar_t* updateCoresBtn;

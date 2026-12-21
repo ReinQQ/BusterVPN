@@ -71,6 +71,17 @@ enum class ActiveTab {
     Settings = 3,
 };
 
+enum class UpdateState {
+    Idle = 0,
+    Checking = 1,
+    Available = 2,
+    Downloading = 3,
+    Extracting = 4,
+    ReadyToInstall = 5,
+    Installing = 6,
+    Error = 7,
+};
+
 struct MainWindow : MainWindowT<MainWindow> {
     MainWindow();
     ~MainWindow();
@@ -80,6 +91,14 @@ struct MainWindow : MainWindowT<MainWindow> {
         winrt::Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const& args
     );
     void OnDismissErrorClicked(
+        winrt::Windows::Foundation::IInspectable const& sender,
+        winrt::Microsoft::UI::Xaml::RoutedEventArgs const& args
+    );
+    void OnUpdateBannerActionClicked(
+        winrt::Windows::Foundation::IInspectable const& sender,
+        winrt::Microsoft::UI::Xaml::RoutedEventArgs const& args
+    );
+    void OnDismissUpdateBannerClicked(
         winrt::Windows::Foundation::IInspectable const& sender,
         winrt::Microsoft::UI::Xaml::RoutedEventArgs const& args
     );
@@ -357,6 +376,7 @@ private:
     Microsoft::UI::Dispatching::DispatcherQueueTimer resizeDebounceTimer_{ nullptr };
     Microsoft::UI::Dispatching::DispatcherQueueTimer sessionTimer_{ nullptr };
     Microsoft::UI::Dispatching::DispatcherQueueTimer ipRefreshTimer_{ nullptr };
+    Microsoft::UI::Dispatching::DispatcherQueueTimer startupUpdateTimer_{ nullptr };
     std::vector<ProfileEntry> profiles_;
     std::vector<ProfileEntry> filteredProfiles_;
     std::vector<ProfileEntry> serversTabFilteredProfiles_;
@@ -445,6 +465,18 @@ private:
     std::atomic<bool> ipFetchInFlight_{ false };
     std::atomic<uint64_t> ipFetchGen_{ 0 };
 
+    // Auto-update state (persists across tab switches without re-fetching)
+    UpdateState updateState_{ UpdateState::Idle };
+    std::string availableUpdateVersion_;
+    std::string availableUpdateNotes_;
+    std::string downloadedUpdateZipPath_;
+    std::string stagedUpdateDir_;
+    std::string preparedUpdateBatPath_;
+    std::string lastUpdateError_;
+    bool updateBannerDismissed_{ false };
+    std::atomic<bool> updateCheckInFlight_{ false };
+    std::atomic<bool> updateInstallInFlight_{ false };
+
     [[nodiscard]] ::BusterVPN::AppLang CurrentLang() const;
     void InitializeTypographyAndAssets();
     void AttachCompositionMotion();
@@ -524,6 +556,10 @@ private:
     void ApplyPreset(const std::string& presetId);
     void RunServiceActionWithElevation(const std::string& serviceVerb);
     void RunMaintenance(const std::string& action, bool notifyBanner = true);
+    void StartUpdateCheckAsync(bool silentIfErrorOrUpToDate);
+    void StartUpdateInstallPipeline();
+    void LaunchPreparedUpdateAndQuit();
+    void RenderUpdateUiState();
     void PersistSettingsFromUi();
     void PerformExplicitQuit();
     void SetWindowMinimizedState(bool minimized);

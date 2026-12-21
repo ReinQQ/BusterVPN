@@ -130,6 +130,11 @@ std::string FfiBridge::DownloadUpdateJson(const std::string& targetDir) {
     return res.to_string();
 }
 
+std::string FfiBridge::ExtractUpdateJson(const std::string& zipPath, const std::string& stagingDir) {
+    FfiString res(buster_extract_update_json(zipPath.c_str(), stagingDir.c_str()));
+    return res.to_string();
+}
+
 std::string FfiBridge::VerifyCoresJson(const std::string& coresDir) {
     FfiString res(buster_verify_cores_json(coresDir.c_str()));
     return res.to_string();
