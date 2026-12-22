@@ -11,6 +11,10 @@ use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::path::Path;
 use std::process::Command;
 use std::os::windows::process::CommandExt;
+use windows::Win32::NetworkManagement::IpHelper::{
+    DeleteIpForwardEntry2, FreeMibTable, GetIfTable2, GetIpForwardTable2, MIB_IF_ROW2,
+    MIB_IPFORWARD_ROW2,
+};
 use crate::error::WindowsError;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -30,6 +34,7 @@ pub fn is_elevated() -> bool {
     use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+    // SAFETY: TokenElevation writes into a correctly sized buffer, and we close the token once.
     unsafe {
         let mut token = windows::Win32::Foundation::HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
@@ -60,7 +65,9 @@ pub fn resolve_server_ipv4(server_host: &str) -> Result<Vec<String>, WindowsErro
     }
 
     // Flush DNS cache immediately before resolving so stale entries are never pinned into /32 bypass routes.
-    flush_dns_cache();
+    if let Err(e) = flush_dns_cache() {
+        tracing::warn!("DNS cache flush before resolution failed: {e}");
+    }
 
     // Try resolving host:443 to get socket addresses
     let socket_str = format!("{}:443", host);
@@ -197,14 +204,22 @@ pub fn add_server_bypass_route(
 }
 
 /// Removes all host bypass routes previously installed by BusterVPN.
-pub fn remove_server_bypass_route(bypass_route: &TunBypassRoute) {
-    for addr in &bypass_route.added_addresses {
-        let _ = Command::new("route")
-            .args(["DELETE", addr])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+pub fn remove_server_bypass_route(route: &TunBypassRoute) -> Result<(), WindowsError> {
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_INET};
+    fn ipv4(address: &SOCKADDR_INET) -> Option<String> {
+        // SAFETY: The family tag identifies which member of SOCKADDR_INET is initialized.
+        unsafe {
+            (address.si_family == AF_INET).then(|| {
+                Ipv4Addr::from(address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()).to_string()
+            })
+        }
     }
-    tracing::info!("VPN server bypass routes removed: {:?}", bypass_route.added_addresses);
+    remove_routes(|row| {
+        row.DestinationPrefix.PrefixLength == 32
+            && ipv4(&row.DestinationPrefix.Prefix)
+                .is_some_and(|ip| route.added_addresses.contains(&ip))
+            && ipv4(&row.NextHop).as_ref() == Some(&route.physical_gateway)
+    })
 }
 
 /// Applies static DNS servers to a network interface using `netsh.exe`.
@@ -262,39 +277,86 @@ pub fn apply_dns_servers(interface_name: &str, dns_servers: &[String]) -> Result
     Ok(true)
 }
 
-type WintunOpenAdapterFn = unsafe extern "system" fn(pool: *const u16, name: *const u16) -> *mut std::ffi::c_void;
-type WintunCloseAdapterFn = unsafe extern "system" fn(adapter: *mut std::ffi::c_void);
+struct MibTable(*const std::ffi::c_void);
 
-/// Removes split default virtual routes installed during TUN session.
-/// 0.0.0.0/1 and 128.0.0.0/1 take priority over the physical 0.0.0.0/0 route;
-/// deleting them un-blackholes all IPv4 traffic back to the physical gateway.
-pub fn remove_virtual_tun_routes() {
-    let _ = Command::new("route")
-        .args(["DELETE", "0.0.0.0", "MASK", "128.0.0.0"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+impl Drop for MibTable {
+    fn drop(&mut self) {
+        // SAFETY: Constructed only from successful IP Helper table allocations.
+        unsafe { FreeMibTable(self.0) };
+    }
+}
 
-    let _ = Command::new("route")
-        .args(["DELETE", "128.0.0.0", "MASK", "128.0.0.0"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+fn tun_interfaces() -> Result<Vec<(u32, String)>, WindowsError> {
+    let mut table = std::ptr::null_mut();
+    // SAFETY: GetIfTable2 returns NumEntries contiguous rows, kept alive by the table guard.
+    unsafe {
+        GetIfTable2(&mut table).ok()?;
+        let _owner = MibTable(table.cast());
+        let rows = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
+            (*table).NumEntries as usize,
+        );
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let len = row.Alias.iter().position(|&c| c == 0)?;
+                let alias = String::from_utf16_lossy(&row.Alias[..len]);
+                (alias == "BusterVPN_TUN" || alias == "BusterVPN")
+                    .then_some((row.InterfaceIndex, alias))
+            })
+            .collect())
+    }
+}
 
-    // Delete split IPv6 routes if present
-    let _ = Command::new("netsh")
-        .args(["interface", "ipv6", "delete", "route", "::/1", "interface=BusterVPN_TUN"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+fn remove_routes(matches: impl Fn(&MIB_IPFORWARD_ROW2) -> bool) -> Result<(), WindowsError> {
+    use windows::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+    let mut table = std::ptr::null_mut();
+    let mut errors = Vec::new();
+    // SAFETY: The snapshot remains owned throughout iteration. Deletion affects the OS table
+    // and does not invalidate the snapshot returned by GetIpForwardTable2.
+    unsafe {
+        GetIpForwardTable2(AF_UNSPEC, &mut table).ok()?;
+        let _owner = MibTable(table.cast());
+        let rows = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
+            (*table).NumEntries as usize,
+        );
+        for row in rows.iter().filter(|row| matches(row)) {
+            let status = DeleteIpForwardEntry2(row);
+            if status != ERROR_NOT_FOUND {
+                if let Err(e) = status.ok() {
+                    errors.push(format!(
+                        "Delete route on interface {}: {e}",
+                        row.InterfaceIndex
+                    ));
+                }
+            }
+        }
+    }
+    cleanup_result(errors)
+}
 
-    let _ = Command::new("netsh")
-        .args(["interface", "ipv6", "delete", "route", "8000::/1", "interface=BusterVPN_TUN"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+fn cleanup_result(errors: Vec<String>) -> Result<(), WindowsError> {
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(errors.join("; ")).into())
+    }
+}
 
-    tracing::info!("Removed virtual TUN routes (0.0.0.0/1, 128.0.0.0/1)");
+pub fn remove_virtual_tun_routes() -> Result<(), WindowsError> {
+    let interfaces = tun_interfaces()?;
+    remove_routes(|row| {
+        row.DestinationPrefix.PrefixLength == 1
+            && interfaces
+                .iter()
+                .any(|(index, _)| *index == row.InterfaceIndex)
+    })
 }
 
 /// Flushes the Windows DNS resolver cache to clear stale tunnel DNS entries.
-pub fn flush_dns_cache() {
+pub fn flush_dns_cache() -> Result<(), WindowsError> {
     use windows::core::s;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::FreeLibrary;
@@ -302,154 +364,96 @@ pub fn flush_dns_cache() {
 
     let mut flushed_api = false;
     let wide_dns: Vec<u16> = "dnsapi.dll".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: The export has the DNSAPI BOOL(void) ABI and is invoked before unloading.
     unsafe {
         if let Ok(module) = LoadLibraryW(PCWSTR(wide_dns.as_ptr())) {
             if let Some(proc) = GetProcAddress(module, s!("DnsFlushResolverCache")) {
                 type DnsFlushFn = unsafe extern "system" fn() -> i32;
                 let flush_fn: DnsFlushFn = std::mem::transmute(proc);
-                let _ = flush_fn();
-                flushed_api = true;
+                flushed_api = flush_fn() != 0;
             }
             let _ = FreeLibrary(module);
         }
     }
 
-    let _ = Command::new("ipconfig")
-        .arg("/flushdns")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
-    tracing::info!("DNS cache flushed (DnsFlushResolverCache: {})", flushed_api);
-}
-
-/// Dismantles and cleanly uninstalls the Wintun adapter ("BusterVPN_TUN" / "BusterVPN").
-///
-/// 1. Removes custom virtual routes (0.0.0.0/1, 128.0.0.0/1) FIRST to prevent traffic blackholing.
-/// 2. Clears static DNS from the TUN adapter.
-/// 3. If wintun.dll is present, dynamically calls WintunOpenAdapter and WintunCloseAdapter
-///    to release driver handles and trigger adapter deletion.
-/// 4. Executes netsh interface shutdown commands on "BusterVPN_TUN" and "BusterVPN".
-/// 5. If an orphaned PnP device exists (SWD\Wintun\...), removes it via pnputil.
-/// 6. Flushes the DNS resolver cache.
-/// 7. Resets WinHTTP proxy to prevent system services targeting dead ports.
-pub fn dismantle_wintun_adapter(wintun_dll_path: Option<&Path>) -> Result<(), WindowsError> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::PathBuf;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::FreeLibrary;
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-
-    // 1. Remove virtual split routes FIRST so network traffic is unblocked
-    remove_virtual_tun_routes();
-
-    // 2. Delete static DNS on TUN adapters
-    for iface in &["BusterVPN_TUN", "BusterVPN"] {
-        let _ = Command::new("netsh")
-            .args(["interface", "ip", "delete", "dns", &format!("name={}", iface), "all"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+    if !flushed_api {
+        checked_command("ipconfig", &["/flushdns"])?;
     }
-
-    // 3. Dismantle Wintun adapter via wintun.dll if available
-    let candidate_paths = [
-        wintun_dll_path.map(|p| p.to_path_buf()),
-        Some(PathBuf::from(r"C:\Program Files\BusterVPN\cores\wintun.dll")),
-        Some(PathBuf::from(r"C:\BUSTERVPN\cores\wintun.dll")),
-    ];
-
-    let mut dll_loaded = false;
-    for candidate in candidate_paths.into_iter().flatten() {
-        if candidate.is_file() {
-            let wide_path: Vec<u16> = candidate.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-            unsafe {
-                if let Ok(module) = LoadLibraryW(PCWSTR(wide_path.as_ptr())) {
-                    if let Some(open_proc) = GetProcAddress(module, windows::core::s!("WintunOpenAdapter")) {
-                        if let Some(close_proc) = GetProcAddress(module, windows::core::s!("WintunCloseAdapter")) {
-                            let open_fn: WintunOpenAdapterFn = std::mem::transmute(open_proc);
-                            let close_fn: WintunCloseAdapterFn = std::mem::transmute(close_proc);
-
-                            for pool in &["BusterVPN", "Wintun"] {
-                                for name in &["BusterVPN_TUN", "BusterVPN"] {
-                                    let pool_w: Vec<u16> = pool.encode_utf16().chain(std::iter::once(0)).collect();
-                                    let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-                                    let handle = open_fn(pool_w.as_ptr(), name_w.as_ptr());
-                                    if !handle.is_null() {
-                                        tracing::info!("Dismantling active/orphaned Wintun adapter '{}' in pool '{}'", name, pool);
-                                        close_fn(handle);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let _ = FreeLibrary(module);
-                    dll_loaded = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    if !dll_loaded {
-        tracing::debug!("wintun.dll not directly loaded for adapter teardown; proceeding with system cleanup");
-    }
-
-    // 4. Disable interfaces via netsh
-    for iface in &["BusterVPN_TUN", "BusterVPN"] {
-        let _ = Command::new("netsh")
-            .args(["interface", "set", "interface", &format!("name={}", iface), "admin=disable"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    }
-
-    // 5. Remove orphaned PnP Wintun devices via pnputil if any are left
-    cleanup_orphaned_pnp_adapters();
-
-    // 6. Flush DNS resolver cache
-    flush_dns_cache();
-
-    // 7. Reset WinHTTP proxy
-    let _ = Command::new("netsh")
-        .args(["winhttp", "reset", "proxy"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
     Ok(())
 }
 
-fn cleanup_orphaned_pnp_adapters() {
-    let output = Command::new("pnputil")
-        .args(["/enum-devices", "/class", "Net"])
+fn checked_command(exe: &str, args: &[&str]) -> Result<std::process::Output, WindowsError> {
+    let output = Command::new(exe)
+        .args(args)
         .creation_flags(CREATE_NO_WINDOW)
-        .output();
+        .output()
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{exe} {args:?}: {e}")))?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "{exe} {args:?}: {} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+        .into());
+    }
+    Ok(output)
+}
 
-    if let Ok(out) = output {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut current_instance: Option<String> = None;
-        let mut is_wintun = false;
-
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.contains("SWD\\Wintun\\") || trimmed.contains("SWD\\WINTUN\\") {
-                if let Some(pos) = trimmed.find("SWD\\") {
-                    current_instance = Some(trimmed[pos..].trim().to_string());
-                    is_wintun = true;
-                }
-            } else if trimmed.to_lowercase().contains("bustervpn") {
-                if is_wintun {
-                    if let Some(ref inst) = current_instance {
-                        tracing::info!("Removing orphaned Wintun PnP device: {}", inst);
-                        let _ = Command::new("pnputil")
-                            .args(["/remove-device", inst])
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .output();
+/// The owning process releases its Wintun handles on exit. Clean only residual interfaces.
+/// Opening another Wintun handle here cannot release a handle owned by a different process.
+pub fn dismantle_wintun_adapter(_wintun_dll_path: Option<&Path>) -> Result<(), WindowsError> {
+    let mut errors = Vec::new();
+    if let Err(e) = remove_virtual_tun_routes() {
+        errors.push(format!("TUN routes: {e}"));
+    }
+    match tun_interfaces() {
+        Ok(interfaces) => {
+            for (_, alias) in interfaces {
+                let name = format!("name={alias}");
+                for args in [
+                    &["interface", "ip", "delete", "dns", &name, "all"][..],
+                    &["interface", "set", "interface", &name, "admin=disable"][..],
+                ] {
+                    if let Err(e) = checked_command("netsh", args) {
+                        // The core can remove the adapter between enumeration and netsh.
+                        if !tun_interfaces().is_ok_and(|rows| rows.iter().all(|(_, a)| a != &alias))
+                        {
+                            errors.push(e.to_string());
+                        }
                     }
                 }
-            } else if trimmed.is_empty() {
-                current_instance = None;
-                is_wintun = false;
+            }
+        }
+        Err(e) => errors.push(format!("Enumerate TUN: {e}")),
+    }
+    if let Err(e) = cleanup_orphaned_pnp_adapters() {
+        errors.push(format!("PnP: {e}"));
+    }
+    if let Err(e) = flush_dns_cache() {
+        errors.push(format!("DNS cache: {e}"));
+    }
+    cleanup_result(errors)
+}
+
+fn cleanup_orphaned_pnp_adapters() -> Result<(), WindowsError> {
+    let output = checked_command("pnputil", &["/enum-devices", "/class", "Net"])?;
+    let mut errors = Vec::new();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut instance = None;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() {
+            instance = None;
+        } else if let Some(pos) = line.to_ascii_uppercase().find("SWD\\WINTUN\\") {
+            instance = Some(&line[pos..]);
+        } else if line.to_ascii_lowercase().contains("bustervpn") {
+            if let Some(id) = instance.take() {
+                if let Err(e) = checked_command("pnputil", &["/remove-device", id]) {
+                    errors.push(e.to_string());
+                }
             }
         }
     }
+    cleanup_result(errors)
 }
 
 #[cfg(test)]
@@ -486,11 +490,11 @@ Network Destination        Netmask          Gateway       Interface  Metric
 
     #[test]
     fn test_remove_virtual_tun_routes() {
-        remove_virtual_tun_routes();
+        remove_virtual_tun_routes().unwrap();
     }
 
     #[test]
     fn test_flush_dns_cache() {
-        flush_dns_cache();
+        flush_dns_cache().unwrap();
     }
 }

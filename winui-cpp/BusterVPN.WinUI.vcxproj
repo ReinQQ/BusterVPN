@@ -57,6 +57,8 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
+    <!-- An absent optional .NET Framework SDK otherwise adds a relative LIB entry. -->
+    <LibraryPath Condition="'$(NETFXSDKDir)' == ''">$(LibraryPath.Replace(';lib\um\x64;', ';'))</LibraryPath>
     <GeneratedFilesDir>$(IntDir)Generated Files\</GeneratedFilesDir>
     <XamlGeneratedOutputPath>$(GeneratedFilesDir)</XamlGeneratedOutputPath>
     <OutputPath>$(OutDir)</OutputPath>
@@ -78,7 +80,7 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <AdditionalDependencies>buster_ffi.dll.lib;comctl32.lib;comdlg32.lib;psapi.lib;shell32.lib;user32.lib;gdi32.lib;dwmapi.lib;shcore.lib;ole32.lib;CoreMessaging.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>buster_ffi.dll.lib;advapi32.lib;comctl32.lib;comdlg32.lib;psapi.lib;shell32.lib;user32.lib;gdi32.lib;dwmapi.lib;shcore.lib;ole32.lib;CoreMessaging.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories Condition="'$(Configuration)'=='Debug'">$(ProjectDir)..\target\debug;$(ProjectDir)..\target\release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalLibraryDirectories Condition="'$(Configuration)'=='Release'">$(ProjectDir)..\target\release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
@@ -225,14 +227,15 @@
     <Copy SourceFiles="@(_BusterAssets)"
           DestinationFiles="@(_BusterAssets->'$(OutDir)assets\%(RecursiveDir)%(Filename)%(Extension)')"
           SkipUnchangedFiles="true" />
-    <Copy SourceFiles="$(ProjectDir)..\target\release\buster_ffi.dll"
-          DestinationFolder="$(OutDir)"
-          Condition="Exists('$(ProjectDir)..\target\release\buster_ffi.dll')"
-          SkipUnchangedFiles="true" />
-    <Copy SourceFiles="$(ProjectDir)..\target\release\busterctl.exe"
-          DestinationFolder="$(OutDir)"
-          Condition="Exists('$(ProjectDir)..\target\release\busterctl.exe')"
-          SkipUnchangedFiles="true" />
+    <ItemGroup>
+      <_BusterRust Include="$(ProjectDir)..\target\release\buster_ffi.dll;$(ProjectDir)..\target\release\buster-service.exe;$(ProjectDir)..\target\release\busterctl.exe;$(ProjectDir)..\target\release\buster-updater.exe" />
+      <_BusterCore Include="$(ProjectDir)..\cores\sing-box.exe;$(ProjectDir)..\cores\xray.exe;$(ProjectDir)..\cores\wintun.dll;$(ProjectDir)..\cores\geosite-ru.srs;$(ProjectDir)..\cores\geoip-ru.srs" />
+      <_BusterRequired Include="@(_BusterRust);@(_BusterCore);$(OutDir)BusterVPN.exe;$(OutDir)Microsoft.ui.xaml.dll;$(OutDir)Microsoft.WindowsAppRuntime.dll;$(OutDir)Microsoft.UI.Windowing.dll" />
+    </ItemGroup>
+    <Error Condition="!Exists('%(_BusterRequired.Identity)')" Text="Missing required runtime file %(_BusterRequired.Identity)" />
+    <Error Condition="'@(_BusterWinUiPris)' == '' Or '@(_BusterAppXbf)' == ''" Text="Missing WinUI PRI or XBF inputs" />
+    <Copy SourceFiles="@(_BusterRust)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(_BusterCore)" DestinationFolder="$(OutDir)cores" SkipUnchangedFiles="true" />
     <PropertyGroup>
       <_MakePriExe>$(WindowsSdkDir)bin\$(TargetPlatformVersion)\x64\makepri.exe</_MakePriExe>
       <_MakePriExe Condition="!Exists('$(_MakePriExe)')">$(MSBuildProgramFiles32)\Windows Kits\10\bin\10.0.26100.0\x64\makepri.exe</_MakePriExe>
@@ -245,11 +248,16 @@
           DestinationFiles="@(_BusterWinUiPris->'$(_PriStagingDir)%(RecursiveDir)%(Filename)%(Extension)')" />
     <Copy SourceFiles="@(_BusterAssets)"
           DestinationFiles="@(_BusterAssets->'$(_PriStagingDir)assets\%(RecursiveDir)%(Filename)%(Extension)')" />
-    <Exec Condition="Exists('$(_MakePriExe)')"
+    <Error Condition="!Exists('$(_MakePriExe)')" Text="makepri.exe is required" />
+    <Delete Files="$(OutDir)resources.pri" />
+    <Exec
           Command="&quot;$(_MakePriExe)&quot; createconfig /cf &quot;$(IntDir)priconfig.xml&quot; /dq en-US /o &amp;&amp; &quot;$(_MakePriExe)&quot; new /pr &quot;$(_PriStagingDir).&quot; /cf &quot;$(IntDir)priconfig.xml&quot; /of &quot;$(OutDir)resources.pri&quot; /o" />
     <Copy SourceFiles="$(OutDir)BusterVPN.exe"
           DestinationFiles="$(OutDir)buster-app.exe"
-          Condition="Exists('$(OutDir)BusterVPN.exe')"
           OverwriteReadOnlyFiles="true" />
+    <ItemGroup>
+      <_BusterOutput Include="$(OutDir)resources.pri;$(OutDir)buster-app.exe;$(OutDir)buster-updater.exe;$(OutDir)buster_ffi.dll;$(OutDir)buster-service.exe;$(OutDir)busterctl.exe;$(OutDir)App.xbf;$(OutDir)MainWindow.xbf" />
+    </ItemGroup>
+    <Error Condition="!Exists('%(_BusterOutput.Identity)')" Text="Missing staged output %(_BusterOutput.Identity)" />
   </Target>
 </Project>

@@ -62,6 +62,7 @@ public:
     static int32_t EnableWinInetProxy(uint16_t httpPort, uint16_t socksPort);
     static int32_t DisableWinInetProxy();
     static std::string CheckUpdateJson();
+    static std::string PrepareNativeUpdateJson(const std::string& snapshot);
     static std::string DownloadUpdateJson(const std::string& targetDir);
     static std::string ExtractUpdateJson(const std::string& zipPath, const std::string& stagingDir);
     static std::string VerifyCoresJson(const std::string& coresDir);

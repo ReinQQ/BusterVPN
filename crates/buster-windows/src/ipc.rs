@@ -341,45 +341,62 @@ impl BusterServiceClient {
 /// Service Control Manager (SCM) lifecycle operations.
 pub struct WindowsServiceManager;
 
+struct ScHandleGuard(windows::Win32::System::Services::SC_HANDLE);
+
+impl Drop for ScHandleGuard {
+    fn drop(&mut self) {
+        // SAFETY: Only successful SCM opens create guards. Each guard uniquely owns its handle.
+        unsafe {
+            let _ = windows::Win32::System::Services::CloseServiceHandle(self.0);
+        }
+    }
+}
+
+impl ScHandleGuard {
+    fn manager(access: u32) -> Result<Self> {
+        // SAFETY: Null machine and database select the local active SCM database.
+        unsafe { windows::Win32::System::Services::OpenSCManagerW(None, None, access) }
+            .map(Self)
+            .context("OpenSCManagerW")
+    }
+
+    fn service(&self, access: u32) -> windows::core::Result<Self> {
+        let name: Vec<_> = SERVICE_NAME.encode_utf16().chain([0]).collect();
+        // SAFETY: The manager and NUL-terminated name live through OpenServiceW.
+        unsafe {
+            windows::Win32::System::Services::OpenServiceW(
+                self.0,
+                windows::core::PCWSTR(name.as_ptr()),
+                access,
+            )
+            .map(Self)
+        }
+    }
+}
+
 impl WindowsServiceManager {
-    /// Queries the service status in SCM.
-    pub fn query_status() -> WindowsServiceState {
+    pub fn query_status() -> Result<WindowsServiceState> {
+        use windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
         use windows::Win32::System::Services::*;
 
-        // SAFETY: OpenSCManagerW/OpenServiceW/QueryServiceStatus operate on valid null-terminated UTF-16 buffers and all opened handles are closed before return.
-        unsafe {
-            let scm = match OpenSCManagerW(None, None, SC_MANAGER_CONNECT) {
-                Ok(h) if !h.is_invalid() => h,
-                _ => return WindowsServiceState::NotInstalled,
-            };
-
-            let name_w: Vec<u16> = SERVICE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
-            let svc = match OpenServiceW(scm, windows::core::PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS) {
-                Ok(h) if !h.is_invalid() => h,
-                _ => {
-                    let _ = CloseServiceHandle(scm);
-                    return WindowsServiceState::NotInstalled;
-                }
-            };
-
-            let mut status = SERVICE_STATUS::default();
-            let res = QueryServiceStatus(svc, &mut status);
-
-            let _ = CloseServiceHandle(svc);
-            let _ = CloseServiceHandle(scm);
-
-            if res.is_ok() {
-                match status.dwCurrentState {
-                    SERVICE_RUNNING => WindowsServiceState::Running,
-                    SERVICE_STOPPED => WindowsServiceState::Stopped,
-                    SERVICE_START_PENDING => WindowsServiceState::StartPending,
-                    SERVICE_STOP_PENDING => WindowsServiceState::StopPending,
-                    other => WindowsServiceState::Other(other.0),
-                }
-            } else {
-                WindowsServiceState::NotInstalled
+        let manager = ScHandleGuard::manager(SC_MANAGER_CONNECT)?;
+        let service = match manager.service(SERVICE_QUERY_STATUS) {
+            Ok(service) => service,
+            Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {
+                return Ok(WindowsServiceState::NotInstalled);
             }
-        }
+            Err(e) => return Err(e).context("OpenServiceW(query)"),
+        };
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: The service handle and status output are valid for this synchronous query.
+        unsafe { QueryServiceStatus(service.0, &mut status) }.context("QueryServiceStatus")?;
+        Ok(match status.dwCurrentState {
+            SERVICE_RUNNING => WindowsServiceState::Running,
+            SERVICE_STOPPED => WindowsServiceState::Stopped,
+            SERVICE_START_PENDING => WindowsServiceState::StartPending,
+            SERVICE_STOP_PENDING => WindowsServiceState::StopPending,
+            other => WindowsServiceState::Other(other.0),
+        })
     }
 
     /// Installs the BusterVPNService Windows Service.
@@ -391,117 +408,82 @@ impl WindowsServiceManager {
 
         // SAFETY: All UTF-16 string pointers stay alive across CreateServiceW and opened SCM/service handles are closed before returning.
         unsafe {
-            let scm = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
-                .context("Failed to open Service Control Manager with administrative rights")?;
-
+            let scm = ScHandleGuard::manager(SC_MANAGER_CREATE_SERVICE)?;
             let name_w: Vec<u16> = SERVICE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
             let display_w: Vec<u16> = SERVICE_DISPLAY_NAME.encode_utf16().chain(std::iter::once(0)).collect();
             let path_w: Vec<u16> = bin_path.encode_utf16().chain(std::iter::once(0)).collect();
 
-            let svc = CreateServiceW(
-                scm,
-                windows::core::PCWSTR(name_w.as_ptr()),
-                windows::core::PCWSTR(display_w.as_ptr()),
-                SERVICE_ALL_ACCESS,
-                SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_AUTO_START,
-                SERVICE_ERROR_NORMAL,
-                windows::core::PCWSTR(path_w.as_ptr()),
-                None,
-                None,
-                None,
-                None,
-                None,
+            let _service = ScHandleGuard(
+                CreateServiceW(
+                    scm.0,
+                    windows::core::PCWSTR(name_w.as_ptr()),
+                    windows::core::PCWSTR(display_w.as_ptr()),
+                    SERVICE_ALL_ACCESS,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    windows::core::PCWSTR(path_w.as_ptr()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .context("CreateServiceW")?,
             );
-
-            let res = match svc {
-                Ok(h) => {
-                    let _ = CloseServiceHandle(h);
-                    Ok(())
-                }
-                Err(e) => Err(anyhow::anyhow!("CreateServiceW failed: {}", e)),
-            };
-
-            let _ = CloseServiceHandle(scm);
-            res
+            Ok(())
         }
     }
 
-    /// Uninstalls and deletes the BusterVPNService.
     pub fn uninstall_service() -> Result<()> {
         use windows::Win32::System::Services::*;
-
-        let _ = Self::stop_service();
-
-        // SAFETY: OpenSCManagerW/OpenServiceW/DeleteService use valid null-terminated UTF-16 pointers and close all opened handles.
-        unsafe {
-            let scm = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
-                .context("Failed to open Service Control Manager")?;
-
-            let name_w: Vec<u16> = SERVICE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
-            let delete_access = 0x00010000u32; // DELETE standard access right
-            let svc = OpenServiceW(scm, windows::core::PCWSTR(name_w.as_ptr()), delete_access)
-                .context("Failed to open BusterVPNService for deletion")?;
-
-            let res = match DeleteService(svc) {
-                Ok(_) => Ok(()),
-                Err(e) => Err(anyhow::anyhow!("DeleteService failed: {}", e)),
-            };
-
-            let _ = CloseServiceHandle(svc);
-            let _ = CloseServiceHandle(scm);
-            res
-        }
+        Self::stop_service()?;
+        let manager = ScHandleGuard::manager(SC_MANAGER_CONNECT)?;
+        let service = manager
+            .service(0x00010000)
+            .context("OpenServiceW(delete)")?;
+        // SAFETY: The guard owns the handle opened with DELETE access.
+        unsafe { DeleteService(service.0) }.context("DeleteService")
     }
 
-    /// Starts BusterVPNService.
     pub fn start_service() -> Result<()> {
         use windows::Win32::System::Services::*;
+        let manager = ScHandleGuard::manager(SC_MANAGER_CONNECT)?;
+        let service = manager
+            .service(SERVICE_START)
+            .context("OpenServiceW(start)")?;
+        // SAFETY: The service guard stays alive and there are no argument pointers.
+        unsafe { StartServiceW(service.0, None) }.context("StartServiceW")
+    }
 
-        // SAFETY: OpenSCManagerW/OpenServiceW/StartServiceW use valid null-terminated UTF-16 pointers and close all opened handles.
-        unsafe {
-            let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
-                .context("Failed to open Service Control Manager")?;
-
-            let name_w: Vec<u16> = SERVICE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
-            let svc = OpenServiceW(scm, windows::core::PCWSTR(name_w.as_ptr()), SERVICE_START)
-                .context("Failed to open BusterVPNService to start")?;
-
-            let res = match StartServiceW(svc, None) {
-                Ok(_) => Ok(()),
-                Err(e) => Err(anyhow::anyhow!("StartServiceW failed: {}", e)),
-            };
-
-            let _ = CloseServiceHandle(svc);
-            let _ = CloseServiceHandle(scm);
-            res
+    pub fn restart_service() -> Result<()> {
+        Self::stop_service()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            match Self::query_status()? {
+                WindowsServiceState::Stopped => return Self::start_service(),
+                WindowsServiceState::NotInstalled => bail!("BusterVPNService is not installed"),
+                _ if std::time::Instant::now() >= deadline => bail!("BusterVPNService stop timed out"),
+                _ => std::thread::sleep(Duration::from_millis(250)),
+            }
         }
     }
 
-    /// Stops BusterVPNService.
     pub fn stop_service() -> Result<()> {
+        use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE};
         use windows::Win32::System::Services::*;
 
-        // SAFETY: OpenSCManagerW/OpenServiceW/ControlService use valid null-terminated UTF-16 pointers and close all opened handles.
-        unsafe {
-            let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
-                .context("Failed to open Service Control Manager")?;
-
-            let name_w: Vec<u16> = SERVICE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
-            let svc = match OpenServiceW(scm, windows::core::PCWSTR(name_w.as_ptr()), SERVICE_STOP) {
-                Ok(h) => h,
-                Err(_) => {
-                    let _ = CloseServiceHandle(scm);
-                    return Ok(());
-                }
-            };
-
-            let mut status = SERVICE_STATUS::default();
-            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
-
-            let _ = CloseServiceHandle(svc);
-            let _ = CloseServiceHandle(scm);
-            Ok(())
+        let manager = ScHandleGuard::manager(SC_MANAGER_CONNECT)?;
+        let service = match manager.service(SERVICE_STOP) {
+            Ok(service) => service,
+            Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => return Ok(()),
+            Err(e) => return Err(e).context("OpenServiceW(stop)"),
+        };
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: The guard owns the handle, and status is writable until ControlService returns.
+        match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } {
+            Err(e) if e.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => Ok(()),
+            result => result.context("ControlService(STOP)"),
         }
     }
 }

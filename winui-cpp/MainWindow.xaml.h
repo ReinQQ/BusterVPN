@@ -85,6 +85,7 @@ enum class UpdateState {
 struct MainWindow : MainWindowT<MainWindow> {
     MainWindow();
     ~MainWindow();
+    bool StartInTray();
 
     void OnBrandLogoClicked(
         winrt::Windows::Foundation::IInspectable const& sender,
@@ -469,9 +470,12 @@ private:
     UpdateState updateState_{ UpdateState::Idle };
     std::string availableUpdateVersion_;
     std::string availableUpdateNotes_;
-    std::string downloadedUpdateZipPath_;
-    std::string stagedUpdateDir_;
-    std::string preparedUpdateBatPath_;
+    std::string updateSnapshot_;
+    std::string preparedRunnerPath_;
+    std::string preparedJobPath_;
+    bool preparedHasService_{ false };
+    std::atomic<bool> coreUpdateInFlight_{ false };
+    std::atomic<bool> coreVerificationInFlight_{ false };
     std::string lastUpdateError_;
     bool updateBannerDismissed_{ false };
     std::atomic<bool> updateCheckInFlight_{ false };
@@ -558,10 +562,10 @@ private:
     void RunMaintenance(const std::string& action, bool notifyBanner = true);
     void StartUpdateCheckAsync(bool silentIfErrorOrUpToDate);
     void StartUpdateInstallPipeline();
-    void LaunchPreparedUpdateAndQuit();
+    void ReadUpdateResult();
     void RenderUpdateUiState();
     void PersistSettingsFromUi();
-    void PerformExplicitQuit();
+    void PerformExplicitQuit(bool forUpdate = false);
     void SetWindowMinimizedState(bool minimized);
     void RestoreAndFocusWindow();
     void HideToTray();

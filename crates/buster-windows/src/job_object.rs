@@ -16,28 +16,31 @@ use crate::error::WindowsError;
 #[derive(Debug)]
 pub struct SafeJobObject(HANDLE);
 
+// SAFETY: A kernel job handle is process-wide and may move between threads.
 unsafe impl Send for SafeJobObject {}
+// SAFETY: Job operations are synchronized by Windows and only Drop closes the handle.
 unsafe impl Sync for SafeJobObject {}
 
 impl SafeJobObject {
     /// Creates a new anonymous Job Object configured to kill all member processes on close.
     pub fn new() -> Result<Self, WindowsError> {
+        // SAFETY: The job owns the handle immediately, and info is valid for the call.
         unsafe {
-            let handle = CreateJobObjectW(None, None)?;
+            let job = Self(CreateJobObjectW(None, None)?);
 
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             info.BasicLimitInformation.LimitFlags =
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
 
             SetInformationJobObject(
-                handle,
+                job.0,
                 JobObjectExtendedLimitInformation,
                 &info as *const _ as *const c_void,
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )?;
 
             tracing::debug!("Created Windows Job Object with KILL_ON_JOB_CLOSE limit");
-            Ok(Self(handle))
+            Ok(job)
         }
     }
 
@@ -47,6 +50,7 @@ impl SafeJobObject {
             return Err(WindowsError::MissingProcessHandle);
         }
 
+        // SAFETY: The job remains owned and the child supplies its live process handle.
         unsafe {
             AssignProcessToJobObject(self.0, process_handle)?;
         }
@@ -58,6 +62,7 @@ impl SafeJobObject {
     /// Explicitly terminates all processes currently associated with this Job Object.
     pub fn terminate(&self, exit_code: u32) -> Result<(), WindowsError> {
         if !self.0.is_invalid() {
+            // SAFETY: The borrowed job handle remains open until Drop.
             unsafe {
                 TerminateJobObject(self.0, exit_code)?;
             }
@@ -74,6 +79,7 @@ impl SafeJobObject {
 impl Drop for SafeJobObject {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: This is the sole owner and the last use of the handle.
             unsafe {
                 let _ = CloseHandle(self.0);
             }

@@ -98,6 +98,7 @@ impl FirewallKillSwitch {
         // Keep all COM interface lifetimes inside an inner block so they are released
         // strictly before `_com` calls `CoUninitialize()`.
         (|| -> Result<(), WindowsError> {
+            // SAFETY: ComGuard owns this apartment and outlives the policy and rules.
             unsafe {
                 let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)
                     .map_err(|e| diagnose_firewall_error("CoCreateInstance(NetFwPolicy2)", &e))?;
@@ -122,14 +123,14 @@ impl FirewallKillSwitch {
 
                 // Snapshot pre-existing defaults, preserving any prior valid journal so a retry
                 // after an interrupted session never locks in NET_FW_ACTION_BLOCK as the baseline.
-                let journal_existed = self.journal_path.exists();
+                let journal_existed = self.journal_path.try_exists()?;
                 let journal = self.snapshot_or_reuse_journal(&policy)?;
                 if !journal_existed {
                     self.write_journal(&journal)?;
                 }
 
                 // Always remove stale or duplicate BusterVPN_KS_* rules before creating new ones.
-                self.cleanup_rules_internal(&rules);
+                self.cleanup_rules_internal(&rules)?;
 
                 let apply_res = self.apply_rules_and_block(
                     &policy,
@@ -144,10 +145,10 @@ impl FirewallKillSwitch {
                         "Kill Switch activation failed; rolling back rules and firewall defaults: {}",
                         err
                     );
-                    self.cleanup_rules_internal(&rules);
-                    self.restore_default_actions(&policy, &journal);
-                    if !journal_existed {
-                        let _ = std::fs::remove_file(&self.journal_path);
+                    if let Err(rollback) = self.restore(&policy, &rules) {
+                        return Err(WindowsError::Firewall(format!(
+                            "{err}; rollback: {rollback}"
+                        )));
                     }
                     return Err(err);
                 }
@@ -160,6 +161,8 @@ impl FirewallKillSwitch {
         })()
     }
 
+    /// # Safety
+    /// The caller keeps COM initialized on this thread for the lifetime of both interfaces.
     unsafe fn apply_rules_and_block(
         &self,
         policy: &INetFwPolicy2,
@@ -303,41 +306,28 @@ impl FirewallKillSwitch {
         Ok(())
     }
 
+    /// # Safety
+    /// The caller owns a valid policy in the current COM apartment.
     unsafe fn snapshot_or_reuse_journal(
         &self,
         policy: &INetFwPolicy2,
     ) -> Result<KillSwitchJournal, WindowsError> {
-        if self.journal_path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&self.journal_path) {
-                if let Ok(existing) = serde_json::from_str::<KillSwitchJournal>(&content) {
-                    return Ok(existing);
-                }
-            }
+        if let Some(existing) = self.read_journal()? {
+            return Ok(existing);
         }
 
-        let mut domain_action = policy
+        let domain_action = policy
             .get_DefaultOutboundAction(NET_FW_PROFILE2_DOMAIN)
             .map_err(|e| diagnose_firewall_error("get_DefaultOutboundAction(DOMAIN)", &e))?
             .0;
-        let mut private_action = policy
+        let private_action = policy
             .get_DefaultOutboundAction(NET_FW_PROFILE2_PRIVATE)
             .map_err(|e| diagnose_firewall_error("get_DefaultOutboundAction(PRIVATE)", &e))?
             .0;
-        let mut public_action = policy
+        let public_action = policy
             .get_DefaultOutboundAction(NET_FW_PROFILE2_PUBLIC)
             .map_err(|e| diagnose_firewall_error("get_DefaultOutboundAction(PUBLIC)", &e))?
             .0;
-
-        // If all profiles were already left blocked (e.g., deleted journal after crash),
-        // record ALLOW so disable() restores connectivity rather than keeping traffic blocked.
-        if domain_action == NET_FW_ACTION_BLOCK.0
-            && private_action == NET_FW_ACTION_BLOCK.0
-            && public_action == NET_FW_ACTION_BLOCK.0
-        {
-            domain_action = NET_FW_ACTION_ALLOW.0;
-            private_action = NET_FW_ACTION_ALLOW.0;
-            public_action = NET_FW_ACTION_ALLOW.0;
-        }
 
         Ok(KillSwitchJournal {
             domain_action,
@@ -347,126 +337,132 @@ impl FirewallKillSwitch {
         })
     }
 
-    unsafe fn restore_default_actions(&self, policy: &INetFwPolicy2, journal: &KillSwitchJournal) {
-        let _ = policy.put_DefaultOutboundAction(
-            NET_FW_PROFILE2_DOMAIN,
-            NET_FW_ACTION(journal.domain_action),
-        );
-        let _ = policy.put_DefaultOutboundAction(
-            NET_FW_PROFILE2_PRIVATE,
-            NET_FW_ACTION(journal.private_action),
-        );
-        let _ = policy.put_DefaultOutboundAction(
-            NET_FW_PROFILE2_PUBLIC,
-            NET_FW_ACTION(journal.public_action),
-        );
-    }
-
-    /// Disables the Kill Switch and restores the previous default firewall outbound action.
-    pub fn disable(&self) -> Result<(), WindowsError> {
-        let _com = ComGuard::new()?;
-
-        (|| -> Result<(), WindowsError> {
-            unsafe {
-                let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)
-                    .map_err(|e| diagnose_firewall_error("CoCreateInstance(NetFwPolicy2)", &e))?;
-                let rules: INetFwRules = policy
-                    .Rules()
-                    .map_err(|e| diagnose_firewall_error("INetFwPolicy2::Rules", &e))?;
-
-                self.cleanup_rules_internal(&rules);
-
-                let (domain_act, private_act, public_act) = if self.journal_path.exists() {
-                    if let Ok(content) = std::fs::read_to_string(&self.journal_path) {
-                        if let Ok(journal) = serde_json::from_str::<KillSwitchJournal>(&content) {
-                            (
-                                NET_FW_ACTION(journal.domain_action),
-                                NET_FW_ACTION(journal.private_action),
-                                NET_FW_ACTION(journal.public_action),
-                            )
-                        } else {
-                            (NET_FW_ACTION_ALLOW, NET_FW_ACTION_ALLOW, NET_FW_ACTION_ALLOW)
-                        }
-                    } else {
-                        (NET_FW_ACTION_ALLOW, NET_FW_ACTION_ALLOW, NET_FW_ACTION_ALLOW)
-                    }
-                } else {
-                    (NET_FW_ACTION_ALLOW, NET_FW_ACTION_ALLOW, NET_FW_ACTION_ALLOW)
-                };
-
-                policy
-                    .put_DefaultOutboundAction(NET_FW_PROFILE2_DOMAIN, domain_act)
-                    .map_err(|e| diagnose_firewall_error("put_DefaultOutboundAction(DOMAIN)", &e))?;
-                policy
-                    .put_DefaultOutboundAction(NET_FW_PROFILE2_PRIVATE, private_act)
-                    .map_err(|e| diagnose_firewall_error("put_DefaultOutboundAction(PRIVATE)", &e))?;
-                policy
-                    .put_DefaultOutboundAction(NET_FW_PROFILE2_PUBLIC, public_act)
-                    .map_err(|e| diagnose_firewall_error("put_DefaultOutboundAction(PUBLIC)", &e))?;
-
-                if self.journal_path.exists() {
-                    let _ = std::fs::remove_file(&self.journal_path);
-                }
-
-                tracing::info!("Kill Switch disabled and firewall defaults restored");
-                Ok(())
+    fn read_journal(&self) -> Result<Option<KillSwitchJournal>, WindowsError> {
+        let bytes = match std::fs::read(&self.journal_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let saved: KillSwitchJournal = serde_json::from_slice(&bytes)
+            .map_err(|e| WindowsError::Firewall(format!("Invalid Kill Switch journal: {e}")))?;
+        for action in [
+            saved.domain_action,
+            saved.private_action,
+            saved.public_action,
+        ] {
+            if action != NET_FW_ACTION_ALLOW.0 && action != NET_FW_ACTION_BLOCK.0 {
+                return Err(WindowsError::Firewall(format!(
+                    "Invalid firewall action {action}"
+                )));
             }
-        })()
+        }
+        Ok(Some(saved))
     }
 
-    /// Removes all residual `BusterVPN_KS_*` rules.
-    pub fn cleanup_all(&self) -> Result<(), WindowsError> {
-        let _com = ComGuard::new()?;
-        (|| -> Result<(), WindowsError> {
+    fn restore_with(
+        &self,
+        cleanup: Result<(), WindowsError>,
+        mut apply: impl FnMut(NET_FW_PROFILE_TYPE2, NET_FW_ACTION) -> Result<(), WindowsError>,
+    ) -> Result<(), WindowsError> {
+        let mut errors = Vec::new();
+        if let Err(e) = cleanup {
+            errors.push(e.to_string());
+        }
+        match self.read_journal() {
+            Ok(Some(saved)) => {
+                let actions = [
+                    saved.domain_action,
+                    saved.private_action,
+                    saved.public_action,
+                ];
+                for (&profile, action) in PROFILES.iter().zip(actions) {
+                    if let Err(e) = apply(profile, NET_FW_ACTION(action)) {
+                        errors.push(format!("profile {}: {e}", profile.0));
+                    }
+                }
+                if errors.is_empty() {
+                    std::fs::remove_file(&self.journal_path)?;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => errors.push(format!("read Kill Switch journal: {e}")),
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(WindowsError::Firewall(errors.join("; ")))
+        }
+    }
+
+    fn restore(&self, policy: &INetFwPolicy2, rules: &INetFwRules) -> Result<(), WindowsError> {
+        self.restore_with(self.cleanup_rules_internal(rules), |profile, action| {
+            // SAFETY: Both calls use a live apartment-local policy and a validated profile/action.
             unsafe {
-                let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)
-                    .map_err(|e| diagnose_firewall_error("CoCreateInstance(NetFwPolicy2)", &e))?;
-                let rules: INetFwRules = policy
-                    .Rules()
-                    .map_err(|e| diagnose_firewall_error("INetFwPolicy2::Rules", &e))?;
-                self.cleanup_rules_internal(&rules);
+                policy.put_DefaultOutboundAction(profile, action)?;
+                if policy.get_DefaultOutboundAction(profile)? != action {
+                    return Err(WindowsError::Firewall("Policy readback mismatch".into()));
+                }
             }
             Ok(())
-        })()
+        })
     }
 
-    /// Recovers firewall settings if an orphaned recovery journal or leftover rules exist on startup.
+    pub fn disable(&self) -> Result<(), WindowsError> {
+        let _com = ComGuard::new()?;
+        // SAFETY: Both interfaces are released on this thread before ComGuard.
+        unsafe {
+            let policy: INetFwPolicy2 =
+                CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)?;
+            let rules = policy.Rules()?;
+            self.restore(&policy, &rules)
+        }
+    }
+
+    pub fn cleanup_all(&self) -> Result<(), WindowsError> {
+        self.disable()
+    }
+
     pub fn recover_if_needed(&self) -> Result<bool, WindowsError> {
-        if self.journal_path.exists() {
-            tracing::warn!(
-                "Found stale Kill Switch journal at '{}'. Restoring firewall defaults...",
-                self.journal_path.display()
-            );
-            self.disable()?;
-            return Ok(true);
+        // An unreadable journal still requires rule cleanup, with the read error propagated.
+        if matches!(self.journal_path.try_exists(), Ok(false)) && try_present_rules()?.is_empty() {
+            return Ok(false);
         }
-
-        if self.has_any_leftover_rules() {
-            tracing::warn!("Found leftover BusterVPN_KS_* firewall rules without journal; cleaning up...");
-            self.cleanup_all()?;
-            return Ok(true);
-        }
-
-        Ok(false)
+        self.disable()?;
+        Ok(true)
     }
 
-    fn has_any_leftover_rules(&self) -> bool {
-        !list_present_kill_switch_rules().is_empty()
-    }
-
-    fn cleanup_rules_internal(&self, rules: &INetFwRules) {
-        for name in KS_ALL_RULE_NAMES {
-            let bstr = BSTR::from(*name);
-            for _ in 0..MAX_DUPLICATE_RULE_REMOVALS {
+    fn cleanup_rules_internal(&self, rules: &INetFwRules) -> Result<(), WindowsError> {
+        let mut errors = Vec::new();
+        for &name in KS_ALL_RULE_NAMES {
+            let key = BSTR::from(name);
+            for count in 0..=MAX_DUPLICATE_RULE_REMOVALS {
+                // SAFETY: The caller holds the apartment and the rule name lives through both calls.
                 unsafe {
-                    if rules.Item(&bstr).is_err() {
+                    match rules.Item(&key) {
+                        Err(e) if missing_rule(&e) => break,
+                        Err(e) => {
+                            errors.push(format!("query {name}: {e}"));
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                    if count == MAX_DUPLICATE_RULE_REMOVALS {
+                        errors.push(format!("duplicate rules remain: {name}"));
                         break;
                     }
-                    if rules.Remove(&bstr).is_err() {
+                    if let Err(e) = rules.Remove(&key) {
+                        if !missing_rule(&e) {
+                            errors.push(format!("remove {name}: {e}"));
+                        }
                         break;
                     }
                 }
             }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(WindowsError::Firewall(errors.join("; ")))
         }
     }
 
@@ -483,6 +479,7 @@ impl FirewallKillSwitch {
         local_addrs: Option<&str>,
         remote_addrs: Option<&str>,
     ) -> Result<(), WindowsError> {
+        // SAFETY: The caller holds ComGuard, and COM copies each BSTR during the call.
         unsafe {
             let rule: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| diagnose_firewall_error(&format!("CoCreateInstance(NetFwRule:{})", name), &e))?;
@@ -585,6 +582,7 @@ fn query_scm_service_state(service_name: &str) -> String {
         SERVICE_STATUS, SERVICE_STOPPED, SERVICE_STOP_PENDING,
     };
 
+    // SAFETY: The name is NUL terminated, status is writable, and both handles are closed.
     unsafe {
         let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT) else {
             return "Unavailable".to_string();
@@ -684,6 +682,7 @@ struct ComGuard {
 
 impl ComGuard {
     fn new() -> Result<Self, WindowsError> {
+        // SAFETY: COM is initialized on the calling thread and balanced in Drop on success.
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             if hr == S_OK || hr == S_FALSE {
@@ -707,6 +706,7 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.should_uninit {
+            // SAFETY: Only a successful CoInitializeEx needs the matching uninitialize.
             unsafe {
                 CoUninitialize();
             }
@@ -715,33 +715,94 @@ impl Drop for ComGuard {
 }
 
 /// Returns any `BusterVPN_KS_*` Windows Firewall rules currently present.
-pub fn list_present_kill_switch_rules() -> Vec<String> {
-    let Ok(_com) = ComGuard::new() else {
-        return Vec::new();
-    };
+fn missing_rule(error: &windows::core::Error) -> bool {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND};
+    [ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND]
+        .iter()
+        .any(|code| error.code() == code.to_hresult())
+}
+
+fn try_present_rules() -> Result<Vec<String>, WindowsError> {
+    let _com = ComGuard::new()?;
     let mut found = Vec::new();
-    // SAFETY: ComGuard initializes COM on this thread before creating NetFwPolicy2 and
-    // inspecting read-only rule existence; all COM interfaces drop before ComGuard drops.
+    // SAFETY: All firewall interfaces stay on this apartment and drop before ComGuard.
     unsafe {
-        let Ok(policy) = CoCreateInstance::<_, INetFwPolicy2>(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) else {
-            return found;
-        };
-        let Ok(rules) = policy.Rules() else {
-            return found;
-        };
+        let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)?;
+        let rules = policy.Rules()?;
         for &name in KS_ALL_RULE_NAMES {
-            if rules.Item(&BSTR::from(name)).is_ok() {
-                found.push(name.to_string());
+            match rules.Item(&BSTR::from(name)) {
+                Ok(_) => found.push(name.to_string()),
+                Err(e) if missing_rule(&e) => {}
+                Err(e) => return Err(e.into()),
             }
         }
     }
-    found
+    Ok(found)
+}
+
+pub fn list_present_kill_switch_rules() -> Vec<String> {
+    try_present_rules().unwrap_or_else(|e| {
+        tracing::warn!("Unable to list Kill Switch rules: {e}");
+        Vec::new()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+    #[test]
+    fn only_confirmed_restoration_consumes_a_valid_journal() {
+        let path = std::env::temp_dir().join(format!("ks-test-{}.json", std::process::id()));
+        let ks = FirewallKillSwitch::new(&path);
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(ks
+            .restore_with(Ok(()), |_, _| panic!("invalid journal"))
+            .is_err());
+        assert!(path.exists());
+        let mut saved = KillSwitchJournal {
+            domain_action: NET_FW_ACTION_BLOCK.0,
+            private_action: NET_FW_ACTION_ALLOW.0,
+            public_action: -1,
+            enabled_at_utc: Utc::now(),
+        };
+        ks.write_journal(&saved).unwrap();
+        assert!(ks
+            .restore_with(Ok(()), |_, _| panic!("invalid action"))
+            .is_err());
+        saved.public_action = NET_FW_ACTION_BLOCK.0;
+        ks.write_journal(&saved).unwrap();
+        let mut calls = 0;
+        assert!(ks
+            .restore_with(Ok(()), |_, _| {
+                calls += 1;
+                Err(WindowsError::Firewall("readback".into()))
+            })
+            .is_err());
+        assert_eq!(calls, 3);
+        assert!(path.exists());
+        let failure = Err(WindowsError::Firewall("rules busy".into()));
+        assert!(ks.restore_with(failure, |_, _| Ok(())).is_err());
+        assert!(path.exists());
+        let mut actions = Vec::new();
+        ks.restore_with(Ok(()), |_, a| {
+            actions.push(a.0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            actions,
+            [
+                saved.domain_action,
+                saved.private_action,
+                saved.public_action
+            ]
+        );
+        assert!(!path.exists());
+        ks.restore_with(Ok(()), |_, _| panic!("missing journal"))
+            .unwrap();
+    }
 
     #[test]
     fn test_firewall_rule_constants() {
@@ -758,6 +819,7 @@ mod tests {
 
     #[test]
     fn test_com_guard_on_sta_and_mta_threads() {
+        // SAFETY: This test balances STA initialization and cleanup on a dedicated thread.
         let sta_handle = std::thread::spawn(|| unsafe {
             let sta_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             assert!(sta_hr == S_OK || sta_hr == S_FALSE);

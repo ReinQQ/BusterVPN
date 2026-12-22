@@ -107,7 +107,7 @@
                                     UseLayoutRounding="True"
                                     VerticalAlignment="Center">
                                 <TextBlock x:Name="VersionBadgeText"
-                                           Text="v2.1"
+                                           Text="v2.2"
                                            TextWrapping="NoWrap"
                                            HorizontalAlignment="Center"
                                            VerticalAlignment="Center"
@@ -1945,7 +1945,7 @@
                                         <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                             <FontIcon Glyph="&#xE895;" FontSize="14" Foreground="{ThemeResource BusterAccentBrush}" />
                                             <TextBlock x:Name="SectionUpdatesTitle"
-                                                       Text="Обновления и ядра (v2.1)"
+                                                       Text="Обновления и ядра (v2.2)"
                                                        FontFamily="{StaticResource BusterDisplayFont}"
                                                        FontWeight="Normal"
                                                        FontSize="13"
@@ -1972,7 +1972,7 @@
                                     </Grid>
 
                                     <TextBlock x:Name="UpdateStatusText"
-                                               Text="Установлена актуальная версия клиента v2.1"
+                                               Text="Установлена актуальная версия клиента v2.2"
                                                FontFamily="{StaticResource BusterBodyFont}"
                                                FontWeight="Normal"
                                                TextWrapping="Wrap"

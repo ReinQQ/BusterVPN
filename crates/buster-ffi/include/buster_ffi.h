@@ -88,7 +88,13 @@ BUSTER_FFI_API int32_t buster_wininet_proxy_disable(void);
 BUSTER_FFI_API char* buster_check_update_json(void);
 
 /**
- * Downloads and verifies the update archive into `target_dir`.
+ * Prepares the checked snapshot (the data object returned by buster_check_update_json).
+ * Returns runner_path, job_path and has_service. Free with buster_free_string.
+ */
+BUSTER_FFI_API char* buster_prepare_native_update_json(const char* snapshot);
+
+/**
+ * Legacy download using the last successful check in this process.
  * Caller must free returned string with `buster_free_string`.
  */
 BUSTER_FFI_API char* buster_download_update_json(const char* target_dir);

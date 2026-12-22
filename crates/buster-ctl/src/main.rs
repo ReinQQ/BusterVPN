@@ -90,7 +90,7 @@ fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 async fn cmd_status() -> Result<()> {
-    let svc_state = WindowsServiceManager::query_status();
+    let svc_state = WindowsServiceManager::query_status()?;
     println!("Windows Service: {:?}", svc_state);
 
     if !BusterServiceClient::is_service_available().await {
@@ -278,7 +278,7 @@ async fn cmd_connect(profile_target: Option<&str>) -> Result<()> {
 fn cmd_service(action: &str) -> Result<()> {
     match action.to_lowercase().as_str() {
         "status" => {
-            let status = WindowsServiceManager::query_status();
+            let status = WindowsServiceManager::query_status()?;
             println!("BusterVPNService SCM Status: {:?}", status);
         }
         "install" => {
@@ -304,15 +304,8 @@ fn cmd_service(action: &str) -> Result<()> {
         }
         "restart" => {
             println!("Restarting BusterVPNService...");
-            let _ = WindowsServiceManager::stop_service();
-            for _ in 0..20 {
-                if WindowsServiceManager::query_status() == buster_windows::ipc::WindowsServiceState::Stopped {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-            WindowsServiceManager::start_service()?;
-            println!("BusterVPNService restarted successfully.");
+            WindowsServiceManager::restart_service()?;
+            println!("Restart signal sent to BusterVPNService.");
         }
         other => {
             println!("Unknown service action: '{}'. Valid actions: install, uninstall, start, stop, restart, status", other);

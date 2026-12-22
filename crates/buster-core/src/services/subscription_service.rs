@@ -10,8 +10,8 @@ use crate::models::{
 pub use crate::models::decode_subscription_title;
 use crate::parsing::{is_clash_yaml, parse_clash_profiles, parse_share_link};
 
-pub const APP_VERSION: &str = "2.1";
-pub const USER_AGENT: &str = "BusterVPN/2.1 (Windows NT 10.0; Win64; x64)";
+pub const APP_VERSION: &str = "2.2";
+pub const USER_AGENT: &str = "BusterVPN/2.2 (Windows NT 10.0; Win64; x64)";
 
 pub struct SubscriptionService {
     client: reqwest::Client,
@@ -231,8 +231,8 @@ mod tests {
 
     #[test]
     fn test_app_version_and_user_agent() {
-        assert_eq!(APP_VERSION, "2.1");
-        assert!(USER_AGENT.contains("2.1"));
+        assert_eq!(APP_VERSION, "2.2");
+        assert!(USER_AGENT.contains("2.2"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
-﻿; Standalone NSIS installer for BusterVPN v2.1 (native WinUI 3 client).
-; Expects staged files in STAGE_DIR (default: $%TEMP%\BusterVPN-v2.1-stage).
+﻿; Standalone NSIS installer for BusterVPN v2.2 (native WinUI 3 client).
+; Expects staged files in STAGE_DIR (default: $%TEMP%\BusterVPN-v2.2-stage).
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -10,13 +10,13 @@ SetCompressorDictSize 32
 !include "x64.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.1"
+  !define APP_VERSION "2.2"
 !endif
 !ifndef VI_PRODUCT_VERSION
-  !define VI_PRODUCT_VERSION "2.1.0.0"
+  !define VI_PRODUCT_VERSION "2.2.0.0"
 !endif
 !ifndef STAGE_DIR
-  !define STAGE_DIR "$%TEMP%\BusterVPN-v2.1-stage"
+  !define STAGE_DIR "$%TEMP%\BusterVPN-v2.2-stage"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\BusterVPN_Setup_v${APP_VERSION}.exe"
@@ -64,6 +64,9 @@ ShowUnInstDetails show
 LangString FINISH_RUN_TEXT ${LANG_RUSSIAN} "Запустить ${APP_NAME} ${APP_VERSION}"
 LangString FINISH_RUN_TEXT ${LANG_ENGLISH} "Launch ${APP_NAME} ${APP_VERSION}"
 
+LangString SERVICE_FAILURE ${LANG_RUSSIAN} "Ошибка управления BusterVPNService. Установка или удаление остановлены."
+LangString SERVICE_FAILURE ${LANG_ENGLISH} "BusterVPNService operation failed. Setup or removal has stopped."
+
 ; Version metadata
 VIProductVersion "${VI_PRODUCT_VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${APP_NAME}"
@@ -76,15 +79,15 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "© ${APP_PUBLISHER}"
 !macro _CleanAllShortcuts
   SetShellVarContext current
   Delete "$SMPROGRAMS\${APP_NAME}.lnk"
-  Delete "$SMPROGRAMS\${APP_NAME}\*.lnk"
-  RMDir /r "$SMPROGRAMS\${APP_NAME}"
+  Delete "$SMPROGRAMS\${APP_NAME}\BusterVPN.lnk"
+  RMDir "$SMPROGRAMS\${APP_NAME}"
   Delete "$SMPROGRAMS\buster-app.lnk"
   Delete "$DESKTOP\${APP_NAME}.lnk"
 
   SetShellVarContext all
   Delete "$SMPROGRAMS\${APP_NAME}.lnk"
-  Delete "$SMPROGRAMS\${APP_NAME}\*.lnk"
-  RMDir /r "$SMPROGRAMS\${APP_NAME}"
+  Delete "$SMPROGRAMS\${APP_NAME}\BusterVPN.lnk"
+  RMDir "$SMPROGRAMS\${APP_NAME}"
   Delete "$SMPROGRAMS\buster-app.lnk"
   Delete "$DESKTOP\${APP_NAME}.lnk"
 !macroend
@@ -285,193 +288,57 @@ Function AcceptSafeInstallDir
   Exch $R0
 FunctionEnd
 
-; Cleanly removes old BusterVPN application binaries and WinAppSDK payload from a validated directory.
-; NEVER touches %LOCALAPPDATA%\BusterVPN\ or any user data files (settings.json, profiles.dat, subscriptions.dat).
-; Stack input: target directory path.
-Function CleanOldInstallDir
-  Exch $R0
-  Push $R1
-  Push $R2
-  Push $R3
+!tempfile INVENTORY
+!system 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "InstallerInventory.ps1" -Stage "${STAGE_DIR}" -Output "${INVENTORY}"' = 0
+!include "${INVENTORY}"
+!delfile "${INVENTORY}"
 
-  Push $R0
+; Bound every wait. Abort before deleting or replacing files if SCM cannot stop safely.
+!macro RequestTrayExit
+  ; HWND_MESSAGE, WM_APP + 0x222 (TrayAndHotkey.cpp). Older clients use the bounded fallback.
+  System::Call 'user32::FindWindowExW(p -3, p 0, w "BusterVPN_TrayHotkey_HelperWnd", p 0) p.r2'
+  ${If} $2 != 0
+    System::Call 'user32::PostMessageW(p r2, i 0x8222, p 0, p 0)'
+  ${EndIf}
+!macroend
+
+!macro ManageService action
+  InitPluginsDir
+  File /oname=$PLUGINSDIR\InstallerService.ps1 "InstallerService.ps1"
+  nsExec::ExecToStack /TIMEOUT=60000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\InstallerService.ps1" ${action} "$INSTDIR" "$PREV_INSTALL_DIR"'
+  Pop $0
+  Pop $1
+  DetailPrint "${SERVICE_NAME} ${action}: $0 $1"
+  ${If} $0 != 0
+    MessageBox MB_ICONSTOP|MB_OK "$(SERVICE_FAILURE) (${action}, $0) $\r$\n$1" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+!macroend
+
+Function CleanOldInstallDir
   Call AcceptSafeInstallDir
   Pop $R0
   ${If} $R0 == ""
-    Goto done
+    Return
   ${EndIf}
-
-  ; Only clean directories that actually contain a BusterVPN installation marker.
-  StrCpy $R1 "0"
   ${If} ${FileExists} "$R0\${APP_EXE}"
   ${OrIf} ${FileExists} "$R0\buster-app.exe"
   ${OrIf} ${FileExists} "$R0\buster-service.exe"
-  ${OrIf} ${FileExists} "$R0\buster_ffi.dll"
-  ${OrIf} ${FileExists} "$R0\Uninstall.exe"
-  ${OrIf} ${FileExists} "$R0\unins000.exe"
-    StrCpy $R1 "1"
-  ${EndIf}
-  ${If} $R1 != "1"
-    Goto done
-  ${EndIf}
-
-  DetailPrint "Удаление файлов предыдущей установки: $R0"
-
-  ; Stop service cleanly via existing busterctl if present in this directory.
-  ${If} ${FileExists} "$R0\busterctl.exe"
-    nsExec::Exec '"$R0\busterctl.exe" service stop'
-    Pop $R1
-  ${EndIf}
-
-  ; Remove WinAppSDK locale subdirectories (identified by *.mui or *.pri inside the subfolder).
-  FindFirst $R1 $R2 "$R0\*.*"
-  ${DoWhile} $R2 != ""
-    ${If} $R2 != "."
-    ${AndIf} $R2 != ".."
-      ${If} ${FileExists} "$R0\$R2\*.mui"
-      ${OrIf} ${FileExists} "$R0\$R2\*.pri"
-        RMDir /r "$R0\$R2"
-      ${EndIf}
-    ${EndIf}
-    FindNext $R1 $R2
-  ${Loop}
-  FindClose $R1
-
-  ; Remove old application folders
-  RMDir /r "$R0\assets"
-  RMDir /r "$R0\cores"
-  RMDir /r "$R0\runtimes"
-  RMDir /r "$R0\EBWebView"
-  RMDir /r "$R0\Microsoft.UI.Xaml"
-
-  ; Remove old application executables, WinAppSDK DLLs, resources, and legacy files
-  Delete "$R0\${APP_EXE}"
-  Delete "$R0\buster-app.exe"
-  Delete "$R0\BusterVPN.WinUI.exe"
-  Delete "$R0\buster-service.exe"
-  Delete "$R0\busterctl.exe"
-  Delete "$R0\RestartAgent.exe"
-  Delete "$R0\Uninstall.exe"
-  Delete "$R0\unins000.*"
-  Delete "$R0\*.dll"
-  Delete "$R0\*.pri"
-  Delete "$R0\*.xbf"
-  Delete "$R0\*.xaml"
-  Delete "$R0\WindowsAppRuntime.png"
-  Delete "$R0\*.mui"
-  Delete "$R0\*.winmd"
-  Delete "$R0\*.pdb"
-  Delete "$R0\*.deps.json"
-  Delete "$R0\*.runtimeconfig.json"
-
-  ; Remove directory itself ONLY if empty and distinct from current $INSTDIR
-  Push $INSTDIR
-  Call SanitizeDirPath
-  Pop $R3
-  ${If} $R0 != $R3
+    !insertmacro RemovePayload "$R0"
+    Delete "$R0\BusterVPN.WinUI.exe"
+    Delete "$R0\Uninstall.exe"
     RMDir "$R0"
   ${EndIf}
-
-done:
-  Pop $R3
-  Pop $R2
-  Pop $R1
-  Pop $R0
 FunctionEnd
 
-; Purges legacy v2.0.0 self-contained WinUI 3 binaries/WinAppSDK payload left inside %LOCALAPPDATA%\BusterVPN\.
-; CRITICAL: Runs ONLY when $INSTDIR != "$LOCALAPPDATA\BusterVPN" and NEVER deletes user data:
-;   settings.json, profiles.dat, profiles.json, subscriptions.dat, subscriptions.json, *.log, logs\, runtime\.
 Function CleanLegacyLocalAppData
-  Push $R0
-  Push $R1
-  Push $R2
-  Push $R3
-
-  Push "$LOCALAPPDATA\BusterVPN"
-  Call SanitizeDirPath
-  Pop $R0
-  ${If} $R0 == ""
-    Goto done
+  StrCpy $R0 "$LOCALAPPDATA\BusterVPN"
+  ${If} ${FileExists} "$R0\${APP_EXE}"
+  ${OrIf} ${FileExists} "$R0\buster-app.exe"
+    !insertmacro RemovePayload "$R0"
+    Delete "$R0\BusterVPN.WinUI.exe"
   ${EndIf}
-
-  Push $INSTDIR
-  Call SanitizeDirPath
-  Pop $R1
-  ${If} $R0 == $R1
-    Goto done
-  ${EndIf}
-
-  ${IfNot} ${FileExists} "$R0\*.*"
-    Goto done
-  ${EndIf}
-
-  DetailPrint "Очистка устаревших исполняемых файлов в $R0 (данные пользователя сохраняются)..."
-
-  ; Stop service cleanly if legacy busterctl.exe still sits in %LOCALAPPDATA%\BusterVPN
-  ${If} ${FileExists} "$R0\busterctl.exe"
-    nsExec::Exec '"$R0\busterctl.exe" service stop'
-    Pop $R1
-  ${EndIf}
-
-  ; Delete legacy executables and WinAppSDK payload files (strictly preserving *.json, *.dat, *.log)
-  Delete "$R0\${APP_EXE}"
-  Delete "$R0\buster-app.exe"
-  Delete "$R0\BusterVPN.WinUI.exe"
-  Delete "$R0\buster-service.exe"
-  Delete "$R0\busterctl.exe"
-  Delete "$R0\buster_ffi.dll"
-  Delete "$R0\RestartAgent.exe"
-  Delete "$R0\uninstall.exe"
-  Delete "$R0\Uninstall.exe"
-  Delete "$R0\unins000.exe"
-  Delete "$R0\unins000.dat"
-  Delete "$R0\resources.pri"
-  Delete "$R0\hysteria.exe"
-  Delete "$R0\hysteria_config.yaml"
-  Delete "$R0\geoip.dat"
-  Delete "$R0\geosite.dat"
-  Delete "$R0\WebView2Loader.dll"
-  Delete "$R0\WindowsAppRuntime.png"
-  Delete "$R0\*.dll"
-  Delete "$R0\*.pri"
-  Delete "$R0\*.xbf"
-  Delete "$R0\*.winmd"
-  Delete "$R0\*.mui"
-  Delete "$R0\*.xaml"
-  Delete "$R0\*.deps.json"
-  Delete "$R0\*.runtimeconfig.json"
-
-  ; Delete legacy app payload subfolders ONLY (never logs\ or runtime\)
-  RMDir /r "$R0\assets"
-  RMDir /r "$R0\cores"
-  RMDir /r "$R0\runtimes"
-  RMDir /r "$R0\EBWebView"
-  RMDir /r "$R0\Microsoft.UI.Xaml"
-
-  ; Delete Microsoft.* and WinAppSDK locale subfolders (*.mui / *.pri), skipping logs and runtime
-  FindFirst $R1 $R2 "$R0\*.*"
-  ${DoWhile} $R2 != ""
-    ${If} $R2 != "."
-    ${AndIf} $R2 != ".."
-    ${AndIf} $R2 != "logs"
-    ${AndIf} $R2 != "runtime"
-      StrCpy $R3 $R2 10
-      ${If} $R3 == "Microsoft."
-      ${OrIf} ${FileExists} "$R0\$R2\*.mui"
-      ${OrIf} ${FileExists} "$R0\$R2\*.pri"
-        RMDir /r "$R0\$R2"
-      ${EndIf}
-    ${EndIf}
-    FindNext $R1 $R2
-  ${Loop}
-  FindClose $R1
-
-done:
-  Pop $R3
-  Pop $R2
-  Pop $R1
-  Pop $R0
 FunctionEnd
 
 Function OnDirectoryLeave
@@ -572,25 +439,12 @@ Section "Main" SEC_MAIN
 
   ; 1. Stop BusterVPNService and running processes before cleaning or overwriting binaries.
   DetailPrint "Остановка службы ${SERVICE_NAME} и запущенных процессов..."
-  ${If} ${FileExists} "$INSTDIR\busterctl.exe"
-    nsExec::Exec '"$INSTDIR\busterctl.exe" service stop'
-    Pop $0
-  ${EndIf}
-  nsExec::Exec 'sc.exe stop ${SERVICE_NAME}'
-  Pop $0
-  Sleep 1500
-  nsExec::Exec 'taskkill /F /IM ${APP_EXE} /IM buster-app.exe /IM BusterVPN.WinUI.exe /IM buster-service.exe /IM busterctl.exe /IM RestartAgent.exe /IM sing-box.exe /IM xray.exe /IM hysteria.exe /T'
-  Pop $0
-  Sleep 800
+  !insertmacro RequestTrayExit
+  !insertmacro ManageService Stop
 
   ; 2. Remove stale WebView2 caches and legacy obsolete core/temp files ONLY.
   ; CRITICAL: Never delete %LOCALAPPDATA%\BusterVPN\ settings.json, profiles.dat/json, subscriptions.dat/json, *.log, logs\, or runtime\.
   RMDir /r "$LOCALAPPDATA\app.bustervpn.client\EBWebView"
-  Delete "$LOCALAPPDATA\BusterVPN\*.tmp"
-  Delete "$LOCALAPPDATA\BusterVPN\*.bak"
-  Delete "$LOCALAPPDATA\BusterVPN\session.json"
-  Delete "$LOCALAPPDATA\BusterVPN\proxy_journal.json"
-  Delete "$LOCALAPPDATA\BusterVPN\killswitch_journal.json"
   Delete "$LOCALAPPDATA\BusterVPN\runtime\hysteria.exe"
   Delete "$LOCALAPPDATA\BusterVPN\runtime\geoip.dat"
   Delete "$LOCALAPPDATA\BusterVPN\runtime\geosite.dat"
@@ -628,31 +482,14 @@ Section "Main" SEC_MAIN
   !insertmacro _PurgeUninstallRegKeys
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
 
-  ; 5. Copy fresh staged v2.1 application payload (excluding debug/dev/log artifacts).
+  ; 5. Copy fresh staged v2.2 application payload (excluding debug/dev/log artifacts).
   SetOutPath "$INSTDIR"
-  File /r /x *.pdb /x *.lib /x *.exp /x *.winmd /x *.iobj /x *.ipdb /x *.log "${STAGE_DIR}\*.*"
+  ; InstallPayload includes buster-updater.exe, service, WinAppSDK, assets and cores.
+  !insertmacro InstallPayload
+  SetOutPath "$INSTDIR"
 
-  ; 6. Register (or update binPath) and start BusterVPNService cleanly.
-  DetailPrint "Регистрация и запуск службы ${SERVICE_NAME}..."
-  ${If} ${FileExists} "$INSTDIR\busterctl.exe"
-    nsExec::ExecToLog '"$INSTDIR\busterctl.exe" service install'
-    Pop $0
-    nsExec::Exec 'sc.exe config ${SERVICE_NAME} binPath= "\"$INSTDIR\buster-service.exe\"" start= auto DisplayName= "BusterVPN Background Service"'
-    Pop $0
-    nsExec::ExecToLog '"$INSTDIR\busterctl.exe" service start'
-    Pop $0
-    ${If} $0 != 0
-      nsExec::Exec 'sc.exe start ${SERVICE_NAME}'
-      Pop $0
-    ${EndIf}
-  ${ElseIf} ${FileExists} "$INSTDIR\buster-service.exe"
-    nsExec::Exec 'sc.exe create ${SERVICE_NAME} binPath= "\"$INSTDIR\buster-service.exe\"" start= auto DisplayName= "BusterVPN Background Service"'
-    Pop $0
-    nsExec::Exec 'sc.exe config ${SERVICE_NAME} binPath= "\"$INSTDIR\buster-service.exe\"" start= auto DisplayName= "BusterVPN Background Service"'
-    Pop $0
-    nsExec::Exec 'sc.exe start ${SERVICE_NAME}'
-    Pop $0
-  ${EndIf}
+  ; 6. Verify registered ImagePath and wait for SERVICE_RUNNING.
+  !insertmacro ManageService Register
 
   ; If autostart Task Scheduler task already exists, update its target to the new $INSTDIR\BusterVPN.exe.
   nsExec::Exec 'schtasks.exe /Query /TN "${APP_NAME}"'
@@ -682,30 +519,15 @@ Section "Main" SEC_MAIN
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoRepair" 1
 
-  ; 9. Refresh Windows shell icon cache so crisp v2.1 icons appear immediately.
+  ; 9. Refresh Windows shell icon cache so crisp v2.2 icons appear immediately.
   !insertmacro _RefreshShellIconCache
 SectionEnd
 
 Section "Uninstall"
   ; Stop and uninstall background service cleanly. NEVER delete %LOCALAPPDATA%\BusterVPN\ user data.
   DetailPrint "Остановка и удаление службы ${SERVICE_NAME}..."
-  ${If} ${FileExists} "$INSTDIR\busterctl.exe"
-    nsExec::ExecToLog '"$INSTDIR\busterctl.exe" service stop'
-    Pop $0
-    Sleep 800
-    nsExec::ExecToLog '"$INSTDIR\busterctl.exe" service uninstall'
-    Pop $0
-    Sleep 800
-  ${Else}
-    nsExec::Exec 'sc.exe stop ${SERVICE_NAME}'
-    Pop $0
-    Sleep 1000
-    nsExec::Exec 'sc.exe delete ${SERVICE_NAME}'
-    Pop $0
-  ${EndIf}
-  nsExec::Exec 'taskkill /F /IM ${APP_EXE} /IM buster-app.exe /IM BusterVPN.WinUI.exe /IM buster-service.exe /IM busterctl.exe /IM RestartAgent.exe /IM sing-box.exe /IM xray.exe /IM hysteria.exe /T'
-  Pop $0
-  Sleep 500
+  !insertmacro RequestTrayExit
+  !insertmacro ManageService Uninstall
 
   ; Remove shortcuts across both current and all-users contexts
   !insertmacro _CleanAllShortcuts
@@ -717,10 +539,11 @@ Section "Uninstall"
   Pop $0
 
   ; Remove installed files and directory (preserving %LOCALAPPDATA%\BusterVPN\ profiles/subscriptions/settings)
-  RMDir /r "$INSTDIR\assets"
-  RMDir /r "$INSTDIR\cores"
+  ; RemovePayload deletes only build inventory entries including buster-updater.exe.
+  SetOutPath "$TEMP"
+  !insertmacro RemovePayload "$INSTDIR"
   Delete "$INSTDIR\Uninstall.exe"
-  RMDir /r "$INSTDIR"
+  RMDir "$INSTDIR"
 
   !insertmacro _RefreshShellIconCache
 SectionEnd

@@ -52,8 +52,12 @@ App::App() {
 void App::OnLaunched(LaunchActivatedEventArgs const&) {
     ::BusterVPN::StartupLog::Info("App::OnLaunched creating MainWindow");
     try {
-        window_ = make<MainWindow>();
-        ::BusterVPN::StartupLog::Info("App::OnLaunched MainWindow constructed, calling Activate");
+        auto main = make_self<MainWindow>();
+        window_ = main.as<Microsoft::UI::Xaml::Window>();
+        if (::BusterVPN::SingleInstanceGuard::HasMinimizedFlag(GetCommandLineW()) && main->StartInTray()) {
+            ::BusterVPN::StartupLog::Info("App::OnLaunched minimized to tray");
+            return;
+        }
         window_.Activate();
         ::BusterVPN::StartupLog::Info("App::OnLaunched window Activated ok");
     } catch (winrt::hresult_error const& ex) {

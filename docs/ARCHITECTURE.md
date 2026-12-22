@@ -1,6 +1,6 @@
 # BusterVPN Architecture Specification
 
-This document defines the architectural contract, subsystem boundaries, IPC communication protocols, process supervision model, and network recovery mechanisms of **BusterVPN v2.1**.
+This document defines the architectural contract, subsystem boundaries, IPC communication protocols, process supervision model, and network recovery mechanisms of **BusterVPN v2.2**.
 
 ---
 
@@ -101,9 +101,15 @@ Communication utilizes newline-delimited JSON (`\n`) over `\\.\pipe\BusterVPNSer
 
 ---
 
-## 5. Backward-Compatible 1.6.1 → 2.0.0 Transition Updater
+## 5. Native client updates in v2.2
 
-The updater keeps the primary (`https://vpn.buster.gripe/updates/manifest.json`) and fallback (`https://buster.gripe/updates/manifest.json`) manifest schema, HTTP settings (`.no_gzip().no_brotli().no_deflate()`, 10s connect / 30s read timeouts, status verification, 3 retries with 500ms backoff), and stages `update.bat` / NSIS hooks (`winui-cpp/installer-hooks.nsi`) to:
+WinUI passes the exact checked version, URL and SHA-256 through the FFI. The client verifies the streamed ZIP and stages both entry points, the service, CLI, FFI, native updater, PRI and five core components. After confirmed VPN disconnect and WinINET restoration, WinUI hands off to a temporary copy of `buster-updater.exe`. Directory write access and SCM rights independently determine elevation.
+
+The runner waits for the client process, checks the payload inventory and controls the service through SCM. It backs up replaced files, verifies both entry points and restores the previous running state. Copy, verification and service-start errors initiate rollback. Elevated relaunch uses desktop Explorer. The [update contract](UPDATER_TRANSITION.md) describes the job, results and retained diagnostics.
+
+### Historical transition through v2.1
+
+Earlier clients used the transition batch script. Its original goals were to
 1. Stop `BusterVPNService` cleanly before replacing `buster-service.exe`.
 2. Preserve `BusterVPN.exe` + `buster-app.exe` entry points so `1.6.1` self-update launch hooks never fail.
 3. Safely remove obsolete legacy cores and stale WebView2 `EBWebView` caches **only after** copy succeeds, while strictly preserving `profiles.dat`, `subscriptions.dat`, `settings.json`, and `xray.exe`.

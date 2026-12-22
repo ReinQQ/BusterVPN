@@ -37,6 +37,10 @@ use buster_windows::{
 };
 
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
+use buster_core::services::{native_update, ClientUpdateStatus};
+
+static LAST_CHECK: Mutex<Option<ClientUpdateStatus>> = Mutex::new(None);
+static PREPARE_LOCK: Mutex<Option<[std::fs::File; 2]>> = Mutex::new(None);
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 static SUBSCRIPTIONS_LOCK: Mutex<()> = Mutex::new(());
 static PROFILES_LOCK: Mutex<()> = Mutex::new(());
@@ -99,13 +103,18 @@ fn ffi_json_call<F>(f: F) -> *mut c_char
 where
     F: FnOnce() -> Result<Value, String>,
 {
-    let result = std::panic::catch_unwind(AssertUnwindSafe(f));
-    let payload = match result {
-        Ok(Ok(data)) => json!({ "ok": true, "data": data }),
-        Ok(Err(err)) => json!({ "ok": false, "error": err }),
-        Err(_) => json!({ "ok": false, "error": "panic inside buster_ffi" }),
-    };
-    to_c_string(payload)
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let payload = match f() {
+            Ok(data) => json!({ "ok": true, "data": data }),
+            Err(err) => json!({ "ok": false, "error": err }),
+        };
+        to_c_string(payload)
+    }))
+    .unwrap_or_else(|_| {
+        c"{\"ok\":false,\"error\":\"panic inside buster_ffi\"}"
+            .to_owned()
+            .into_raw()
+    })
 }
 
 fn ffi_int_call<F>(f: F) -> i32
@@ -158,9 +167,7 @@ pub extern "C" fn buster_load_profiles_json() -> *mut c_char {
             .lock()
             .map_err(|_| "profiles lock poisoned".to_string())?;
         let store = ProfileStore::new(data_dir().join("profiles.dat"));
-        let mut profiles = rt
-            .block_on(store.load())
-            .map_err(|e| format!("{:#}", e))?;
+        let mut profiles = rt.block_on(store.load()).map_err(|e| format!("{:#}", e))?;
         for profile in &mut profiles {
             backfill_profile_country_code(profile);
         }
@@ -199,9 +206,7 @@ pub extern "C" fn buster_load_settings_json() -> *mut c_char {
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
         let store = SettingsStore::new(data_dir().join("settings.json"));
-        let mut settings = rt
-            .block_on(store.load())
-            .map_err(|e| format!("{:#}", e))?;
+        let mut settings = rt.block_on(store.load()).map_err(|e| format!("{:#}", e))?;
         let autostart = rt
             .block_on(rt.spawn_blocking(buster_windows::autostart::is_autostart_enabled))
             .unwrap_or(false);
@@ -227,9 +232,7 @@ pub extern "C" fn buster_save_settings_json(
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
         let store = SettingsStore::new(data_dir().join("settings.json"));
-        let current = rt
-            .block_on(store.load())
-            .map_err(|e| format!("{:#}", e))?;
+        let current = rt.block_on(store.load()).map_err(|e| format!("{:#}", e))?;
 
         validate_network_mode_change(&current, &next, tunnel_busy)?;
 
@@ -331,8 +334,9 @@ pub extern "C" fn buster_build_connect_params_json(
             .block_on(rt.spawn_blocking(move || {
                 let ports = allocate_proxy_pair()
                     .map_err(|e| format!("Failed to allocate local proxy ports: {}", e))?;
-                let server_ips = resolve_server_ipv4(&host_bg)
-                    .map_err(|e| format!("Failed to resolve server hostname '{}': {}", host_bg, e))?;
+                let server_ips = resolve_server_ipv4(&host_bg).map_err(|e| {
+                    format!("Failed to resolve server hostname '{}': {}", host_bg, e)
+                })?;
                 sync_runtime_assets(&runtime_dir_bg, &search_dirs)
                     .map_err(|e| format!("Failed to synchronize runtime assets: {}", e))?;
                 Ok::<_, String>((ports, server_ips))
@@ -369,7 +373,9 @@ pub extern "C" fn buster_build_connect_params_json(
             }
             let detour_port = std::net::TcpListener::bind("127.0.0.1:0")
                 .and_then(|l| l.local_addr().map(|a| a.port()))
-                .map_err(|e| format!("Failed to allocate local port for xray.exe sidecar: {}", e))?;
+                .map_err(|e| {
+                    format!("Failed to allocate local port for xray.exe sidecar: {}", e)
+                })?;
             let xray_cfg = build_xray_vless_detour_config_from_parsed(&parsed_server, detour_port)
                 .map_err(|e| format!("Failed to build Xray VLESS detour config: {}", e))?;
             sb_params.vless_socks_detour_port = Some(detour_port);
@@ -451,7 +457,24 @@ pub extern "C" fn buster_check_update_json() -> *mut c_char {
         let status = rt
             .block_on(updater.check_client_update())
             .map_err(|e| format!("{:#}", e))?;
+        *LAST_CHECK.lock().map_err(|e| e.to_string())? = Some(status.clone());
         serde_json::to_value(status).map_err(|e| e.to_string())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn buster_prepare_native_update_json(snapshot: *const c_char) -> *mut c_char {
+    ffi_json_call(|| {
+        // SAFETY: the C caller keeps this NUL-terminated input alive through the call.
+        let raw = read_c_str(snapshot, "snapshot")?;
+        let pin: ClientUpdateStatus = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let mut guard = PREPARE_LOCK.try_lock().map_err(|e| e.to_string())?;
+        *guard = None;
+        let prepared = runtime()?
+            .block_on(native_update::prepare(&pin))
+            .map_err(|e| format!("{e:#}"))?;
+        *guard = Some(prepared.locks);
+        Ok(prepared.response)
     })
 }
 
@@ -464,8 +487,14 @@ pub extern "C" fn buster_download_update_json(target_dir: *const c_char) -> *mut
         }
         let rt = runtime()?;
         let updater = UpdaterService::new();
+        let _guard = PREPARE_LOCK.try_lock().map_err(|e| e.to_string())?;
+        let pin = LAST_CHECK
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone()
+            .ok_or("Check for updates first")?;
         let downloaded = rt
-            .block_on(updater.download_client_update_to_dir(Path::new(dir_str.trim())))
+            .block_on(updater.download_client_update_to_dir(Path::new(dir_str.trim()), &pin))
             .map_err(|e| format!("{:#}", e))?;
         serde_json::to_value(downloaded).map_err(|e| e.to_string())
     })
@@ -485,17 +514,20 @@ pub extern "C" fn buster_verify_cores_json(cores_dir: *const c_char) -> *mut c_c
         let search_dirs = default_cores_search_dirs(&root_dir);
         let runtime_dir_sync = runtime_dir.clone();
         // Only fill missing runtime assets without clobbering already-updated runtime files.
-        let _ = rt.block_on(rt.spawn_blocking(move || {
-            let _ = std::fs::create_dir_all(&runtime_dir_sync);
+        rt.block_on(rt.spawn_blocking(move || {
             let missing_any = buster_core::services::updater::CORE_COMPONENTS
                 .iter()
                 .any(|name| !runtime_dir_sync.join(name).is_file());
             if missing_any {
-                let _ = sync_runtime_assets(&runtime_dir_sync, &search_dirs);
+                sync_runtime_assets(&runtime_dir_sync, &search_dirs)?;
             }
-        }));
-        let report =
-            rt.block_on(updater.check_cores(Path::new(dir_str.trim()), Some(&runtime_dir)));
+            Ok::<_, buster_windows::WindowsError>(())
+        }))
+        .map_err(|e| format!("Runtime sync task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+        let report = rt
+            .block_on(updater.check_cores(Path::new(dir_str.trim()), Some(&runtime_dir)))
+            .map_err(|e| format!("{e:#}"))?;
         serde_json::to_value(report).map_err(|e| e.to_string())
     })
 }
@@ -541,8 +573,7 @@ pub extern "C" fn buster_fuzzy_search_profiles(query: *const c_char) -> *mut c_c
                 .lock()
                 .map_err(|_| "profiles lock poisoned".to_string())?;
             let store = ProfileStore::new(data_dir().join("profiles.dat"));
-            rt.block_on(store.load())
-                .map_err(|e| format!("{:#}", e))?
+            rt.block_on(store.load()).map_err(|e| format!("{:#}", e))?
         };
         for profile in &mut profiles {
             backfill_profile_country_code(profile);
@@ -561,8 +592,7 @@ pub extern "C" fn buster_ping_all_profiles_json() -> *mut c_char {
             let _guard = PROFILES_LOCK
                 .lock()
                 .map_err(|_| "profiles lock poisoned".to_string())?;
-            rt.block_on(store.load())
-                .map_err(|e| format!("{:#}", e))?
+            rt.block_on(store.load()).map_err(|e| format!("{:#}", e))?
         };
 
         let results: HashMap<Uuid, Option<u64>> = rt.block_on(async {
@@ -595,9 +625,7 @@ pub extern "C" fn buster_ping_all_profiles_json() -> *mut c_char {
             let _guard = PROFILES_LOCK
                 .lock()
                 .map_err(|_| "profiles lock poisoned".to_string())?;
-            let mut latest_profiles = rt
-                .block_on(store.load())
-                .map_err(|e| format!("{:#}", e))?;
+            let mut latest_profiles = rt.block_on(store.load()).map_err(|e| format!("{:#}", e))?;
             for profile in &mut latest_profiles {
                 if let Some(latency_opt) = results.get(&profile.id) {
                     match latency_opt {
@@ -634,8 +662,7 @@ pub extern "C" fn buster_smart_connect_profile_json() -> *mut c_char {
                 .lock()
                 .map_err(|_| "profiles lock poisoned".to_string())?;
             let store = ProfileStore::new(data_dir().join("profiles.dat"));
-            rt.block_on(store.load())
-                .map_err(|e| format!("{:#}", e))?
+            rt.block_on(store.load()).map_err(|e| format!("{:#}", e))?
         };
         let selected = select_smart_connect_profile(&profiles)
             .cloned()
@@ -656,9 +683,7 @@ pub extern "C" fn buster_apply_routing_preset_json(preset_id: *const c_char) -> 
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
         let store = SettingsStore::new(data_dir().join("settings.json"));
-        let mut settings = rt
-            .block_on(store.load())
-            .map_err(|e| format!("{:#}", e))?;
+        let mut settings = rt.block_on(store.load()).map_err(|e| format!("{:#}", e))?;
 
         apply_routing_preset(&mut settings, preset);
         rt.block_on(store.save(&settings))
@@ -690,7 +715,8 @@ pub extern "C" fn buster_check_conflicts_json(tunnel_active: bool) -> *mut c_cha
         let rt = runtime()?;
         let report = rt
             .block_on(rt.spawn_blocking(move || check_system_conflicts(tunnel_active)))
-            .map_err(|e| format!("Conflict check task panicked: {}", e))?;
+            .map_err(|e| format!("Conflict check task panicked: {}", e))?
+            .map_err(|e| format!("{e:#}"))?;
         serde_json::to_value(report).map_err(|e| e.to_string())
     })
 }
@@ -732,8 +758,9 @@ pub extern "C" fn buster_extract_update_json(
         if zip_str.trim().is_empty() || staging_str.trim().is_empty() {
             return Err("zip_path and staging_dir cannot be empty".to_string());
         }
-        let effective = extract_update_zip(Path::new(zip_str.trim()), Path::new(staging_str.trim()))
-            .map_err(|e| format!("{:#}", e))?;
+        let effective =
+            extract_update_zip(Path::new(zip_str.trim()), Path::new(staging_str.trim()))
+                .map_err(|e| format!("{:#}", e))?;
         Ok(json!({
             "staging_dir": effective.to_string_lossy().to_string(),
         }))
@@ -856,9 +883,7 @@ pub extern "C" fn buster_import_share_link_json(link: *const c_char) -> *mut c_c
             .lock()
             .map_err(|_| "profiles lock poisoned".to_string())?;
         let store = ProfileStore::new(data_dir().join("profiles.dat"));
-        let mut existing = rt
-            .block_on(store.load())
-            .map_err(|e| format!("{:#}", e))?;
+        let mut existing = rt.block_on(store.load()).map_err(|e| format!("{:#}", e))?;
 
         let mut imported = Vec::with_capacity(new_profiles.len());
         for candidate in new_profiles {
@@ -897,9 +922,7 @@ pub extern "C" fn buster_delete_profile_json(profile_id: *const c_char) -> *mut 
             .lock()
             .map_err(|_| "profiles lock poisoned".to_string())?;
         let store = ProfileStore::new(data_dir().join("profiles.dat"));
-        let mut profiles = rt
-            .block_on(store.load())
-            .map_err(|e| format!("{:#}", e))?;
+        let mut profiles = rt.block_on(store.load()).map_err(|e| format!("{:#}", e))?;
 
         let before = profiles.len();
         profiles.retain(|p| p.id != target_uuid);
@@ -927,9 +950,7 @@ pub extern "C" fn buster_toggle_favorite_profile_json(profile_id: *const c_char)
             .lock()
             .map_err(|_| "profiles lock poisoned".to_string())?;
         let store = ProfileStore::new(data_dir().join("profiles.dat"));
-        let mut profiles = rt
-            .block_on(store.load())
-            .map_err(|e| format!("{:#}", e))?;
+        let mut profiles = rt.block_on(store.load()).map_err(|e| format!("{:#}", e))?;
 
         let updated = {
             let entry = profiles
@@ -955,9 +976,7 @@ pub extern "C" fn buster_load_subscriptions_json() -> *mut c_char {
             .lock()
             .map_err(|_| "subscriptions lock poisoned".to_string())?;
         let store = SubscriptionStore::new(data_dir().join("subscriptions.dat"));
-        let subs = rt
-            .block_on(store.load())
-            .map_err(|e| format!("{:#}", e))?;
+        let subs = rt.block_on(store.load()).map_err(|e| format!("{:#}", e))?;
         serde_json::to_value(subs).map_err(|e| e.to_string())
     })
 }
@@ -1113,7 +1132,10 @@ pub extern "C" fn buster_update_subscription_json(sub_id: *const c_char) -> *mut
                     .ok_or_else(|| format!("Подписка '{}' была удалена", target_uuid))?;
 
                 let mut prev_state: HashMap<String, (bool, Option<i64>)> = HashMap::new();
-                for old in profiles.iter().filter(|p| p.subscription_id == Some(target_uuid)) {
+                for old in profiles
+                    .iter()
+                    .filter(|p| p.subscription_id == Some(target_uuid))
+                {
                     if let Some(raw) = old.raw_link.as_ref() {
                         prev_state.insert(raw.clone(), (old.is_favorite, old.last_latency_ms));
                     }
@@ -1255,6 +1277,16 @@ mod tests {
     }
 
     #[test]
+    fn panics_are_converted_to_abi_errors() {
+        let result = take_ffi_json(ffi_json_call(|| panic!("test JSON")));
+        assert_eq!(
+            result,
+            json!({"ok": false, "error": "panic inside buster_ffi"})
+        );
+        assert_eq!(ffi_int_call(|| panic!("test integer")), -99);
+    }
+
+    #[test]
     fn test_null_pointers_and_free_null() {
         // SAFETY: Passing NULL to buster_free_string is explicitly safe and a no-op.
         unsafe { buster_free_string(std::ptr::null_mut()) };
@@ -1269,8 +1301,12 @@ mod tests {
                 true,
                 false,
             )),
+            take_ffi_json(buster_prepare_native_update_json(std::ptr::null())),
             take_ffi_json(buster_download_update_json(std::ptr::null())),
-            take_ffi_json(buster_extract_update_json(std::ptr::null(), std::ptr::null())),
+            take_ffi_json(buster_extract_update_json(
+                std::ptr::null(),
+                std::ptr::null(),
+            )),
             take_ffi_json(buster_verify_cores_json(std::ptr::null())),
             take_ffi_json(buster_update_cores_json(std::ptr::null())),
             take_ffi_json(buster_fuzzy_search_profiles(std::ptr::null())),
@@ -1293,7 +1329,10 @@ mod tests {
             take_ffi_json(buster_delete_subscription_json(std::ptr::null())),
         ] {
             assert_eq!(resp["ok"], json!(false));
-            assert!(resp["error"].as_str().unwrap_or_default().contains("null pointer"));
+            assert!(resp["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("null pointer"));
         }
 
         assert_eq!(buster_wininet_proxy_enable(0, 0), -2);
@@ -1356,7 +1395,10 @@ mod tests {
         let q_nl = CString::new("гол").expect("cstring");
         let res_nl = take_ffi_json(buster_fuzzy_search_profiles(q_nl.as_ptr()));
         assert_eq!(res_nl["ok"], json!(true));
-        assert_eq!(res_nl["data"]["matches"][0]["profile"]["name"], json!("Amsterdam NL"));
+        assert_eq!(
+            res_nl["data"]["matches"][0]["profile"]["name"],
+            json!("Amsterdam NL")
+        );
 
         let q_ks = CString::new("кс").expect("cstring");
         let res_ks = take_ffi_json(buster_fuzzy_search_profiles(q_ks.as_ptr()));
@@ -1394,7 +1436,8 @@ mod tests {
             accent_theme: "twilight-sparkle".to_string(),
             ..AppSettings::default()
         };
-        let settings_c = CString::new(serde_json::to_string(&settings).expect("json")).expect("cstring");
+        let settings_c =
+            CString::new(serde_json::to_string(&settings).expect("json")).expect("cstring");
         assert_eq!(
             take_ffi_json(buster_save_settings_json(settings_c.as_ptr(), true))["ok"],
             json!(true)
@@ -1402,11 +1445,18 @@ mod tests {
         let loaded_settings = take_ffi_json(buster_load_settings_json());
         assert_eq!(loaded_settings["ok"], json!(true));
         assert_eq!(loaded_settings["data"]["mlp_secret_unlocked"], json!(true));
-        assert_eq!(loaded_settings["data"]["mlp_pony_companion_enabled"], json!(false));
-        assert_eq!(loaded_settings["data"]["accent_theme"], json!("twilight-sparkle"));
+        assert_eq!(
+            loaded_settings["data"]["mlp_pony_companion_enabled"],
+            json!(false)
+        );
+        assert_eq!(
+            loaded_settings["data"]["accent_theme"],
+            json!("twilight-sparkle")
+        );
 
         settings.is_tun_enabled = true;
-        let locked_c = CString::new(serde_json::to_string(&settings).expect("json")).expect("cstring");
+        let locked_c =
+            CString::new(serde_json::to_string(&settings).expect("json")).expect("cstring");
         assert_eq!(
             take_ffi_json(buster_save_settings_json(locked_c.as_ptr(), true))["ok"],
             json!(false)
@@ -1485,7 +1535,9 @@ mod tests {
         let procs = procs_resp["data"].as_array().expect("processes array");
         for proc_item in procs {
             assert!(proc_item["name"].is_string());
-            assert!(proc_item["exe_name"].as_str().is_some_and(|s| s.to_ascii_lowercase().ends_with(".exe")));
+            assert!(proc_item["exe_name"]
+                .as_str()
+                .is_some_and(|s| s.to_ascii_lowercase().ends_with(".exe")));
         }
 
         let mut settings = AppSettings {
@@ -1500,11 +1552,13 @@ mod tests {
         settings.split_tunneling.apps = vec!["discord.exe".into(), "chrome.exe".into()];
         settings.split_tunneling.proxy_apps = vec!["discord.exe".into(), "chrome.exe".into()];
         settings.split_tunneling.bypass_apps = vec!["steam.exe".into()];
-        settings.routing_rules.push(buster_core::models::RoutingRule::new(
-            "youtube.com",
-            buster_core::models::RoutingMatchType::DomainSuffix,
-            buster_core::models::RoutingAction::Proxy,
-        ));
+        settings
+            .routing_rules
+            .push(buster_core::models::RoutingRule::new(
+                "youtube.com",
+                buster_core::models::RoutingMatchType::DomainSuffix,
+                buster_core::models::RoutingAction::Proxy,
+            ));
 
         let payload = CString::new(serde_json::to_string(&settings).unwrap()).unwrap();
         let save_resp = take_ffi_json(buster_save_settings_json(payload.as_ptr(), false));
@@ -1516,10 +1570,19 @@ mod tests {
         assert!(!loaded.bypass_local_networks);
         assert!(!loaded.bypass_ru);
         assert!(!loaded.block_quic);
-        assert_eq!(loaded.dns_profile, buster_core::models::DnsProfile::AdGuardAdBlock);
+        assert_eq!(
+            loaded.dns_profile,
+            buster_core::models::DnsProfile::AdGuardAdBlock
+        );
         assert!(loaded.split_tunneling.enabled);
-        assert_eq!(loaded.split_tunneling.mode, buster_core::models::SplitTunnelMode::ProxySelected);
-        assert_eq!(loaded.split_tunneling.apps, vec!["discord.exe", "chrome.exe"]);
+        assert_eq!(
+            loaded.split_tunneling.mode,
+            buster_core::models::SplitTunnelMode::ProxySelected
+        );
+        assert_eq!(
+            loaded.split_tunneling.apps,
+            vec!["discord.exe", "chrome.exe"]
+        );
         assert_eq!(loaded.split_tunneling.bypass_apps, vec!["steam.exe"]);
         assert_eq!(loaded.routing_rules.len(), 1);
         assert_eq!(loaded.routing_rules[0].value, "youtube.com");
@@ -1551,6 +1614,7 @@ mod tests {
             "buster_wininet_proxy_enable",
             "buster_wininet_proxy_disable",
             "buster_check_update_json",
+            "buster_prepare_native_update_json",
             "buster_download_update_json",
             "buster_extract_update_json",
             "buster_verify_cores_json",

@@ -308,6 +308,9 @@ LRESULT CALLBACK TrayAndHotkey::WindowProc(HWND hwnd, UINT msg, WPARAM wParam, L
     }
 
     switch (msg) {
+    case WM_APP + 0x222: // Installer requests a graceful exit even while hidden in the tray.
+        if (self->callbacks_.onQuit) self->callbacks_.onQuit();
+        return 0;
     case WM_HOTKEY:
         if (static_cast<int>(wParam) == kHotkeyId && self->callbacks_.onOpenSearch) {
             self->callbacks_.onOpenSearch();

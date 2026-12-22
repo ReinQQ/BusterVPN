@@ -37,6 +37,7 @@ public:
     void ShowNotification(const std::wstring& title, const std::wstring& message, bool isError);
 
     [[nodiscard]] bool IsHotkeyRegistered() const noexcept { return hotkeyRegistered_; }
+    [[nodiscard]] bool HasTrayIcon() const noexcept { return trayAdded_; }
     [[nodiscard]] bool IsInitialized() const noexcept { return hwnd_ != nullptr; }
     [[nodiscard]] bool HasLoadedAppIcon() const noexcept { return appIcon_ != nullptr; }
 

@@ -7,22 +7,22 @@ use chrono::Utc;
 use serde_json::json;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::NamedPipeServer;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex};
 use tracing::{error, info, warn};
 
 use buster_core::models::ConnectionStatus;
-use buster_windows::{
-    add_server_bypass_route, apply_dns_servers, dismantle_wintun_adapter, find_physical_gateway,
-    flush_dns_cache, remove_server_bypass_route, remove_virtual_tun_routes,
-    resolve_server_ipv4, sync_runtime_assets, wait_for_sidecar_ready, CoreProcessManager,
-    FirewallKillSwitch, LogLevel, LogLine, LogStream, SafeJobObject, SessionJournal,
-    TunBypassRoute,
-};
 use buster_windows::ipc::{
     classify_pipe_create_error, create_ipc_pipe_server, is_pipe_server_reachable,
     read_bounded_line, BoundedReadError, ConnectTunnelParams, IpcRequest, IpcResponse,
     PipeCreateErrorAction, ServiceConfig, ServiceStatusReport, MAX_IPC_RECORD_BYTES,
     MAX_PIPE_ACCESS_DENIED_RETRIES, PIPE_NAME, SERVICE_NAME,
+};
+
+use buster_windows::{
+    add_server_bypass_route, apply_dns_servers, dismantle_wintun_adapter, find_physical_gateway,
+    remove_server_bypass_route, resolve_server_ipv4, sync_runtime_assets, wait_for_sidecar_ready,
+    CoreProcessManager, FirewallKillSwitch, LogLevel, LogLine, LogStream, SafeJobObject,
+    SessionJournal, TunBypassRoute,
 };
 
 #[derive(Default)]
@@ -39,14 +39,54 @@ struct ServiceState {
     http_port: Option<u16>,
     auto_connect_on_boot: bool,
     last_connect_params: Option<ConnectTunnelParams>,
+    session_id: u64,
+    cancel: Option<watch::Sender<()>>,
 }
 
+impl ServiceState {
+    fn snapshot(&self) -> ServiceConfig {
+        ServiceConfig {
+            auto_connect_on_boot: self.auto_connect_on_boot,
+            last_connect_params: self.last_connect_params.clone(),
+        }
+    }
+
+    fn boot_params(&self) -> Option<ConnectTunnelParams> {
+        if self.session_id == 0 && self.auto_connect_on_boot {
+            self.last_connect_params.clone()
+        } else {
+            None
+        }
+    }
+
+    fn begin_session(&mut self) -> Result<(u64, watch::Receiver<()>)> {
+        self.session_id = self
+            .session_id
+            .checked_add(1)
+            .context("Session ID exhausted")?;
+        let (tx, rx) = watch::channel(());
+        self.cancel = Some(tx);
+        Ok((self.session_id, rx))
+    }
+
+    fn cancel_session(&mut self) {
+        // Dropping the sole sender wakes all subscribers, including late waiters.
+        self.cancel.take();
+    }
+
+    fn is_current(&self, id: u64) -> bool {
+        self.session_id == id && self.cancel.is_some()
+    }
+}
+
+#[derive(Clone)]
 struct ServiceContext {
+    transition: Arc<Mutex<()>>,
     program_data_dir: PathBuf,
     state: Arc<Mutex<ServiceState>>,
     kill_switch: Arc<FirewallKillSwitch>,
     session_journal: Arc<SessionJournal>,
-    stop_notify: Arc<Notify>,
+    stop: watch::Sender<bool>,
 }
 
 impl ServiceContext {
@@ -63,7 +103,8 @@ impl ServiceContext {
             state: Arc::new(Mutex::new(ServiceState::default())),
             kill_switch,
             session_journal,
-            stop_notify: Arc::new(Notify::new()),
+            transition: Arc::new(Mutex::new(())),
+            stop: watch::channel(false).0,
         }
     }
 
@@ -85,97 +126,116 @@ impl ServiceContext {
 
     async fn save_config(&self, cfg: &ServiceConfig) -> Result<()> {
         let path = self.config_file();
-        let json = serde_json::to_string_pretty(cfg)?;
-        tokio::fs::write(&path, json).await?;
+        let json = serde_json::to_vec_pretty(cfg)?;
+        let temp = path.with_extension("json.tmp");
+        let result = async {
+            let mut file = tokio::fs::File::create(&temp).await?;
+            file.write_all(&json).await?;
+            file.flush().await?;
+            file.sync_all().await?;
+            drop(file);
+            tokio::fs::rename(&temp, &path).await
+        }
+        .await;
+        if let Err(e) = result {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(e).with_context(|| format!("Save {}", path.display()));
+        }
         Ok(())
     }
 
     async fn startup_recovery(&self) {
         info!("Running startup recovery for BusterVPNService...");
-        let _ = SessionJournal::recover_all_crash_state(&self.program_data_dir);
-        remove_virtual_tun_routes();
+        if let Err(e) = SessionJournal::recover_all_crash_state(&self.program_data_dir) {
+            warn!("Startup journal recovery: {e}");
+        }
 
-        let runtime_wintun = self.program_data_dir.join("runtime").join("wintun.dll");
-        let wintun_path = if runtime_wintun.is_file() {
-            Some(runtime_wintun.as_path())
-        } else {
-            None
-        };
-        let _ = dismantle_wintun_adapter(wintun_path);
-        flush_dns_cache();
+        if let Err(e) = dismantle_wintun_adapter(None) {
+            warn!("Startup network cleanup: {e}");
+        }
 
         let cfg = self.load_config().await;
         let mut st = self.state.lock().await;
         st.auto_connect_on_boot = cfg.auto_connect_on_boot;
-        st.last_connect_params = cfg.last_connect_params.clone();
-        drop(st);
+        st.last_connect_params = cfg.last_connect_params;
+    }
 
-        if cfg.auto_connect_on_boot {
-            if let Some(params) = cfg.last_connect_params {
-                info!("Auto-connect on boot is enabled; bringing up tunnel for profile '{}'", params.profile_name);
-                let ctx_clone = self.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
-                    if let Err(e) = ctx_clone.do_connect(params).await {
-                        error!("Auto-connect on boot failed: {}", e);
-                    }
-                });
-            }
+    async fn auto_connect(&self) -> Result<()> {
+        let _transition = self.transition.lock().await;
+        let params = self.state.lock().await.boot_params();
+        if let Some(params) = params {
+            self.connect_locked(params).await?;
         }
+        Ok(())
     }
 
     async fn do_connect(&self, params: ConnectTunnelParams) -> Result<()> {
-        let mut st = self.state.lock().await;
-        match st.status {
-            ConnectionStatus::Connected | ConnectionStatus::Error => {
-                drop(st);
-                self.do_disconnect().await;
-                st = self.state.lock().await;
-            }
-            ConnectionStatus::Connecting | ConnectionStatus::Disconnecting => {
-                bail!("Cannot connect: tunnel is currently {:?}", st.status);
-            }
-            ConnectionStatus::Disconnected | ConnectionStatus::Faulted => {}
-        }
-
-        st.status = ConnectionStatus::Connecting;
-        st.active_profile = Some(params.profile_name.clone());
-        drop(st);
-
-        let res = self.execute_connect(&params).await;
-        match res {
-            Ok((core, sidecar)) => {
-                let mut st = self.state.lock().await;
-                st.status = ConnectionStatus::Connected;
-                st.connected_at = Some(Utc::now());
-                st.tun_enabled = params.tun_enabled;
-                st.kill_switch_enabled = params.kill_switch;
-                st.http_port = params.http_port;
-                st.core_process = Some(core);
-                st.sidecar_process = sidecar;
-
-                let cfg = ServiceConfig {
-                    auto_connect_on_boot: st.auto_connect_on_boot,
-                    last_connect_params: Some(params),
-                };
-                drop(st);
-                let _ = self.save_config(&cfg).await;
-                info!("Tunnel successfully established by BusterVPNService");
-                Ok(())
-            }
-            Err(e) => {
-                error!("Connect tunnel execution failed: {}", e);
-                self.do_disconnect().await;
-                let mut st = self.state.lock().await;
-                st.status = ConnectionStatus::Disconnected;
-                st.active_profile = None;
-                st.connected_at = None;
-                Err(e)
-            }
-        }
+        let _transition = self.transition.lock().await;
+        self.connect_locked(params).await
     }
 
-    async fn execute_connect(&self, params: &ConnectTunnelParams) -> Result<(CoreProcessManager, Option<CoreProcessManager>)> {
+    async fn connect_locked(&self, params: ConnectTunnelParams) -> Result<()> {
+        if *self.stop.borrow() {
+            bail!("Service is stopping");
+        }
+        let status = self.state.lock().await.status;
+        if status != ConnectionStatus::Disconnected {
+            self.cleanup_tunnel_resources(ConnectionStatus::Disconnected)
+                .await?;
+        }
+        let (session_id, cancel_rx) = {
+            let mut st = self.state.lock().await;
+            let session = st.begin_session()?;
+            st.status = ConnectionStatus::Connecting;
+            st.active_profile = Some(params.profile_name.clone());
+            session
+        };
+
+        if let Err(e) = self.execute_connect(&params, session_id).await {
+            if let Err(cleanup) = self
+                .cleanup_tunnel_resources(ConnectionStatus::Disconnected)
+                .await
+            {
+                bail!("Connect failed: {e:#}; cleanup: {cleanup:#}");
+            }
+            return Err(e);
+        }
+
+        let mut st = self.state.lock().await;
+        st.status = ConnectionStatus::Connected;
+        st.connected_at = Some(Utc::now());
+        st.tun_enabled = params.tun_enabled;
+        st.kill_switch_enabled = params.kill_switch;
+        st.http_port = params.http_port;
+        self.start_session_tasks(&params, session_id, cancel_rx);
+        let previous = st.last_connect_params.replace(params);
+        let cfg = st.snapshot();
+        drop(st);
+        if let Err(e) = self.save_config(&cfg).await {
+            self.state.lock().await.last_connect_params = previous;
+            if let Err(cleanup) = self
+                .cleanup_tunnel_resources(ConnectionStatus::Disconnected)
+                .await
+            {
+                bail!("Save session failed: {e:#}; cleanup: {cleanup:#}");
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    async fn set_auto_connect(&self, enabled: bool) -> Result<()> {
+        let _transition = self.transition.lock().await;
+        let st = self.state.lock().await;
+        let mut cfg = st.snapshot();
+        cfg.auto_connect_on_boot = enabled;
+        drop(st);
+        self.save_config(&cfg).await?;
+        self.state.lock().await.auto_connect_on_boot = enabled;
+        Ok(())
+    }
+
+    async fn execute_connect(&self, params: &ConnectTunnelParams, session_id: u64) -> Result<()> {
         let runtime_dir = self.program_data_dir.join("runtime");
         tokio::fs::create_dir_all(&runtime_dir).await?;
 
@@ -226,7 +286,10 @@ impl ServiceContext {
         extra_search_dirs.push(PathBuf::from(r"C:\BUSTERVPN\antivpnv2\cores"));
         extra_search_dirs.push(PathBuf::from(r"C:\BUSTERVPN\cores"));
 
-        sync_runtime_assets(&runtime_dir, &extra_search_dirs)
+        let sync_dir = runtime_dir.clone();
+        tokio::task::spawn_blocking(move || sync_runtime_assets(&sync_dir, &extra_search_dirs))
+            .await
+            .context("Runtime sync worker")?
             .context("Failed to synchronize runtime assets")?;
 
         let core_exe = runtime_dir.join("sing-box.exe");
@@ -238,13 +301,10 @@ impl ServiceContext {
 
         // 4. Dismantle stale Wintun if TUN enabled
         if params.tun_enabled {
-            let runtime_wintun = runtime_dir.join("wintun.dll");
-            let target_wintun = if runtime_wintun.is_file() {
-                Some(runtime_wintun)
-            } else {
-                None
-            };
-            let _ = dismantle_wintun_adapter(target_wintun.as_deref());
+            tokio::task::spawn_blocking(|| dismantle_wintun_adapter(None))
+                .await
+                .context("Stale adapter cleanup worker")?
+                .context("Stale adapter cleanup")?;
         }
 
         // Ensure config path passed via args is canonical absolute path
@@ -259,7 +319,6 @@ impl ServiceContext {
         let job = Arc::new(SafeJobObject::new().context("Failed to create SafeJobObject")?);
 
         // 5a. If sidecar config is present, fail fast if xray.exe is missing and verify port readiness before starting sing-box.exe
-        let mut sidecar_opt: Option<CoreProcessManager> = None;
         let mut sidecar_exe_path: Option<PathBuf> = None;
         if let Some(ref sidecar_cfg) = params.sidecar_config {
             let xray_exe = runtime_dir.join("xray.exe");
@@ -307,7 +366,6 @@ impl ServiceContext {
             .context("Failed to spawn xray.exe sidecar detour")?;
 
             let sc_pid = sc.pid();
-            let _ = self.session_journal.record(sc_pid, &xray_exe);
             let (sc_tx, mut sc_rx) = tokio::sync::mpsc::channel::<LogLine>(200);
             sc.start_log_streaming(sc_tx);
 
@@ -315,6 +373,9 @@ impl ServiceContext {
             tokio::spawn(async move {
                 while let Some(line) = sc_rx.recv().await {
                     let mut st = state_clone.lock().await;
+                    if !st.is_current(session_id) {
+                        break;
+                    }
                     if st.recent_logs.len() >= 400 {
                         st.recent_logs.remove(0);
                     }
@@ -322,42 +383,80 @@ impl ServiceContext {
                 }
             });
 
-            wait_for_sidecar_ready(&mut sc, sidecar_port)
-                .await
-                .context("xray.exe sidecar failed readiness check")?;
-
-            info!("Spawned xray.exe sidecar detour (PID: {}) listening on 127.0.0.1:{}", sc_pid, sidecar_port);
-            sidecar_opt = Some(sc);
+            let ready = wait_for_sidecar_ready(&mut sc, sidecar_port).await;
+            self.state.lock().await.sidecar_process = Some(sc);
+            ready.context("xray.exe sidecar failed readiness check")?;
+            self.session_journal.record(sc_pid, &xray_exe)?;
         }
 
         let mut core = CoreProcessManager::spawn_core_with_workdir(&core_exe, core_args, job, &working_dir)
             .with_context(|| format!("Failed to spawn core process at {}", core_exe.display()))?;
 
         let pid = core.pid();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<LogLine>(200);
+        core.start_log_streaming(tx);
+        self.state.lock().await.core_process = Some(core);
         self.session_journal.record(pid, &core_exe)?;
 
-        // 6. Firewall Kill Switch
         if params.kill_switch {
-            if let Err(e) = self.kill_switch.enable_with_sidecar(
-                Some(&core_exe),
-                sidecar_exe_path.as_deref(),
-                &server_ips,
-            ) {
-                let _ = core.terminate();
-                if let Some(mut sc) = sidecar_opt.take() {
-                    let _ = sc.terminate();
-                }
-                return Err(e).context("Failed to activate Windows Firewall Kill Switch");
-            }
+            self.kill_switch
+                .enable_with_sidecar(Some(&core_exe), sidecar_exe_path.as_deref(), &server_ips)
+                .context("Failed to activate Windows Firewall Kill Switch")?;
         }
 
-        // 7. TUN DNS configuration
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                let mut st = state.lock().await;
+                if !st.is_current(session_id) {
+                    break;
+                }
+                if st.recent_logs.len() >= 400 {
+                    st.recent_logs.remove(0);
+                }
+                st.recent_logs.push(line);
+            }
+        });
+        Ok(())
+    }
+
+    fn start_session_tasks(
+        &self,
+        params: &ConnectTunnelParams,
+        session_id: u64,
+        mut cancel: watch::Receiver<()>,
+    ) {
         if params.tun_enabled && !params.dns_servers.is_empty() {
             let dns_list = params.dns_servers.clone();
+            let ctx = self.clone();
+            let mut dns_cancel = cancel.clone();
             tokio::spawn(async move {
                 for attempt in 1..=5 {
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    match apply_dns_servers("BusterVPN_TUN", &dns_list) {
+                    tokio::select! {
+                        _ = dns_cancel.changed() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+                    }
+                    // Hold the transition until netsh exits, including when disconnect is queued.
+                    let _transition = tokio::select! {
+                        _ = dns_cancel.changed() => return,
+                        guard = ctx.transition.lock() => guard,
+                    };
+                    if !ctx.state.lock().await.is_current(session_id) {
+                        return;
+                    }
+                    let servers = dns_list.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        apply_dns_servers("BusterVPN_TUN", &servers)
+                    })
+                    .await;
+                    let result = match result {
+                        Ok(result) => result,
+                        Err(e) => {
+                            warn!("DNS worker failed: {e}");
+                            return;
+                        }
+                    };
+                    match result {
                         Ok(true) => {
                             info!("Configured DNS on BusterVPN_TUN in background service (attempt {})", attempt);
                             break;
@@ -371,39 +470,20 @@ impl ServiceContext {
             });
         }
 
-        // 8. Stream logs into ring buffer
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<LogLine>(200);
-        core.start_log_streaming(tx);
-
-        let state_clone = self.state.clone();
-        tokio::spawn(async move {
-            while let Some(line) = rx.recv().await {
-                let mut st = state_clone.lock().await;
-                if st.recent_logs.len() >= 400 {
-                    st.recent_logs.remove(0);
-                }
-                st.recent_logs.push(line);
-            }
-        });
-
-        // 9. Child Process Watchdog: monitors both sing-box.exe and xray.exe child handles
         let watchdog_ctx = self.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let st = watchdog_ctx.state.lock().await;
-                match st.status {
-                    ConnectionStatus::Connecting => continue,
-                    ConnectionStatus::Connected => break,
-                    _ => return,
+                tokio::select! {
+                    _ = cancel.changed() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
-            }
-
-            loop {
-                tokio::time::sleep(Duration::from_millis(1000)).await;
+                let _transition = tokio::select! {
+                    _ = cancel.changed() => return,
+                    guard = watchdog_ctx.transition.lock() => guard,
+                };
                 let crash_report: Option<(String, String)> = {
                     let mut st = watchdog_ctx.state.lock().await;
-                    if st.status != ConnectionStatus::Connected {
+                    if !st.is_current(session_id) || st.status != ConnectionStatus::Connected {
                         return;
                     }
 
@@ -470,63 +550,106 @@ impl ServiceContext {
                     } else {
                         error!("{} | stderr: {}", reason, stderr);
                     }
-                    watchdog_ctx
-                        .cleanup_tunnel_resources(false, ConnectionStatus::Error)
-                        .await;
+                    if let Err(e) = watchdog_ctx
+                        .cleanup_tunnel_resources(ConnectionStatus::Error)
+                        .await
+                    {
+                        error!("Watchdog cleanup failed: {e:#}");
+                    }
                     break;
                 }
             }
         });
-
-        Ok((core, sidecar_opt))
     }
 
-    async fn cleanup_tunnel_resources(&self, disable_kill_switch: bool, target_status: ConnectionStatus) {
-        if disable_kill_switch {
-            let _ = self.kill_switch.disable();
-        } else {
-            let ks_active = self.state.lock().await.kill_switch_enabled;
-            if ks_active {
-                warn!("Crash watchdog cleanup preserving active Kill Switch firewall rules to prevent traffic leak");
+    // All callers hold transition. Status reads never wait for OS teardown.
+    async fn cleanup_tunnel_resources(&self, target: ConnectionStatus) -> Result<()> {
+        let mut st = self.state.lock().await;
+        st.cancel_session();
+        st.status = ConnectionStatus::Disconnecting;
+        let mut core = st.core_process.take();
+        let mut sidecar = st.sidecar_process.take();
+        let route = st.active_bypass_route.take();
+        let ks_active = st.kill_switch_enabled;
+        drop(st);
+
+        let mut errors = Vec::new();
+        for (name, child) in [("sing-box", &mut core), ("xray", &mut sidecar)] {
+            if let Some(child) = child {
+                if let Err(e) = child.terminate().await {
+                    errors.push(format!("{name}: {e}"));
+                }
+            }
+        }
+        drop((core, sidecar));
+        if errors.is_empty() {
+            if let Err(e) = self.session_journal.clear() {
+                errors.push(format!("Session journal: {e}"));
             }
         }
 
-        remove_virtual_tun_routes();
+        let fw = self.kill_switch.clone();
+        let restore = target == ConnectionStatus::Disconnected;
+        let result = tokio::task::spawn_blocking(move || {
+            let mut failures = Vec::new();
+            let mut retry_route = None;
+            if let Some(route) = route {
+                if let Err(e) = remove_server_bypass_route(&route) {
+                    failures.push(format!("Bypass routes: {e}"));
+                    retry_route = Some(route);
+                }
+            }
+            if let Err(e) = dismantle_wintun_adapter(None) {
+                failures.push(format!("TUN teardown: {e}"));
+            }
+            let mut ks_remaining = ks_active;
+            if restore {
+                let result = if ks_active {
+                    fw.disable()
+                } else {
+                    fw.recover_if_needed().map(|_| ())
+                };
+                match result {
+                    Ok(()) => ks_remaining = false,
+                    Err(e) => {
+                        ks_remaining = true;
+                        failures.push(format!("Kill Switch: {e}"));
+                    }
+                }
+            }
+            (failures, retry_route, ks_remaining)
+        })
+        .await;
 
         let mut st = self.state.lock().await;
-        if let Some(ref route) = st.active_bypass_route {
-            remove_server_bypass_route(route);
+        match result {
+            Ok((failures, retry_route, ks_remaining)) => {
+                errors.extend(failures);
+                st.active_bypass_route = retry_route;
+                st.kill_switch_enabled = ks_remaining;
+            }
+            Err(e) => errors.push(format!("Network cleanup task: {e}")),
         }
-        st.active_bypass_route = None;
-
-        if let Some(mut sidecar) = st.sidecar_process.take() {
-            let _ = sidecar.terminate();
-        }
-        if let Some(mut core) = st.core_process.take() {
-            let _ = core.terminate();
-        }
-        st.status = target_status;
         st.active_profile = None;
         st.connected_at = None;
         st.tun_enabled = false;
         st.http_port = None;
-        if disable_kill_switch {
-            st.kill_switch_enabled = false;
+        if !errors.is_empty() {
+            st.status = ConnectionStatus::Error;
+            bail!("{}", errors.join("; "));
         }
-        drop(st);
-
-        let runtime_wintun = self.program_data_dir.join("runtime").join("wintun.dll");
-        let _ = dismantle_wintun_adapter(if runtime_wintun.is_file() { Some(&runtime_wintun) } else { None });
-
-        flush_dns_cache();
-        self.session_journal.clear();
+        st.status = target;
+        Ok(())
     }
 
-    async fn do_disconnect(&self) {
-        info!("BusterVPNService disconnecting active session...");
-        self.cleanup_tunnel_resources(true, ConnectionStatus::Disconnected)
-            .await;
-        info!("BusterVPNService disconnect teardown complete");
+    async fn do_disconnect(&self) -> Result<()> {
+        let _transition = self.transition.lock().await;
+        // An explicit disconnect also supersedes any delayed connect-on-boot.
+        let mut st = self.state.lock().await;
+        st.session_id = st.session_id.saturating_add(1);
+        drop(st);
+        self.cleanup_tunnel_resources(ConnectionStatus::Disconnected)
+            .await
     }
 
     async fn handle_ipc(&self, req: IpcRequest) -> IpcResponse {
@@ -588,14 +711,18 @@ impl ServiceContext {
                     },
                 }
             }
-            "DisconnectTunnel" => {
-                self.do_disconnect().await;
-                IpcResponse {
+            "DisconnectTunnel" => match self.do_disconnect().await {
+                Ok(()) => IpcResponse {
                     id: req.id,
                     result: Some(json!({"success": true})),
                     error: None,
-                }
-            }
+                },
+                Err(e) => IpcResponse {
+                    id: req.id,
+                    result: None,
+                    error: Some(format!("Disconnect failed: {e:#}")),
+                },
+            },
             "GetLogs" => {
                 let st = self.state.lock().await;
                 let logs = st.recent_logs.clone();
@@ -607,14 +734,13 @@ impl ServiceContext {
             }
             "SetAutoConnectOnBoot" => {
                 let enabled = req.params.and_then(|v| v.as_bool()).unwrap_or(false);
-                let mut st = self.state.lock().await;
-                st.auto_connect_on_boot = enabled;
-                let cfg = ServiceConfig {
-                    auto_connect_on_boot: enabled,
-                    last_connect_params: st.last_connect_params.clone(),
-                };
-                drop(st);
-                let _ = self.save_config(&cfg).await;
+                if let Err(e) = self.set_auto_connect(enabled).await {
+                    return IpcResponse {
+                        id: req.id,
+                        result: None,
+                        error: Some(format!("{e:#}")),
+                    };
+                }
 
                 IpcResponse {
                     id: req.id,
@@ -632,7 +758,7 @@ impl ServiceContext {
             }
             "StopService" => {
                 info!("IPC request: StopService received");
-                self.stop_notify.notify_waiters();
+                self.stop.send_replace(true);
                 IpcResponse {
                     id: req.id,
                     result: Some(json!({"stopping": true})),
@@ -648,21 +774,11 @@ impl ServiceContext {
     }
 }
 
-impl Clone for ServiceContext {
-    fn clone(&self) -> Self {
-        Self {
-            program_data_dir: self.program_data_dir.clone(),
-            state: self.state.clone(),
-            kill_switch: self.kill_switch.clone(),
-            session_journal: self.session_journal.clone(),
-            stop_notify: self.stop_notify.clone(),
-        }
-    }
-}
-
-async fn run_ipc_server(ctx: ServiceContext) -> Result<()> {
+async fn run_ipc_server(ctx: ServiceContext, ready: impl FnOnce() -> Result<()>) -> Result<()> {
+    let mut on_ready = Some(ready);
     info!("Starting IPC server on named pipe {}", PIPE_NAME);
 
+    let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut first = true;
     let mut consecutive_access_denied: u32 = 0;
 
@@ -674,6 +790,9 @@ async fn run_ipc_server(ctx: ServiceContext) -> Result<()> {
                 s
             }
             Err(e) => {
+                if first && tokio::time::Instant::now() >= startup_deadline {
+                    return Err(e).context("IPC listener startup timed out");
+                }
                 let another_instance = is_pipe_server_reachable().await;
                 match classify_pipe_create_error(
                     &e,
@@ -713,40 +832,30 @@ async fn run_ipc_server(ctx: ServiceContext) -> Result<()> {
                         } else {
                             error!("Failed to create named pipe {}: {}", PIPE_NAME, e);
                         }
-                        tokio::select! {
-                            _ = ctx.stop_notify.notified() => {
-                                info!("IPC server stopping on service shutdown");
-                                break;
-                            }
-                            _ = tokio::time::sleep(delay) => continue,
-                        }
+                        tokio::time::sleep(delay).await;
+                        continue;
                     }
                 }
             }
         };
 
-        tokio::select! {
-            _ = ctx.stop_notify.notified() => {
-                info!("IPC server stopping on service shutdown");
-                break;
-            }
-            res = server.connect() => {
-                match res {
-                    Ok(_) => {
-                        let client_ctx = ctx.clone();
-                        tokio::spawn(async move {
-                            handle_client_connection(server, client_ctx).await;
-                        });
-                    }
-                    Err(e) => {
-                        warn!("Pipe connection failed: {}", e);
-                    }
+        if let Some(ready) = on_ready.take() {
+            ready()?;
+            let boot = ctx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if let Err(e) = boot.auto_connect().await {
+                    error!("Auto-connect failed: {e:#}");
                 }
+            });
+        }
+        match server.connect().await {
+            Ok(()) => {
+                tokio::spawn(handle_client_connection(server, ctx.clone()));
             }
+            Err(e) => warn!("Pipe connection failed: {e}"),
         }
     }
-
-    Ok(())
 }
 
 async fn handle_client_connection(server: NamedPipeServer, ctx: ServiceContext) {
@@ -811,7 +920,11 @@ fn program_data_path() -> PathBuf {
     }
 }
 
-async fn async_main(stop_notify: Arc<Notify>, is_console: bool) -> Result<()> {
+async fn async_main(
+    stop: watch::Sender<bool>,
+    is_console: bool,
+    ready: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     if is_pipe_server_reachable().await {
         let msg = format!(
             "Another BusterVPNService instance is already holding {} — stop it with 'sc.exe stop BusterVPNService' first, or run as Administrator if permission was denied",
@@ -822,45 +935,33 @@ async fn async_main(stop_notify: Arc<Notify>, is_console: bool) -> Result<()> {
     }
 
     if is_console {
-        let stop_clone = stop_notify.clone();
+        let stop_clone = stop.clone();
         tokio::spawn(async move {
             if let Ok(()) = tokio::signal::ctrl_c().await {
                 info!("Ctrl-C received, stopping service...");
-                stop_clone.notify_waiters();
+                stop_clone.send_replace(true);
             }
         });
     }
 
     let base_dir = program_data_path();
-    let _ = tokio::fs::create_dir_all(&base_dir).await;
+    tokio::fs::create_dir_all(&base_dir).await?;
 
     let mut ctx = ServiceContext::new(base_dir);
-    ctx.stop_notify = stop_notify.clone();
+    ctx.stop = stop.clone();
     ctx.startup_recovery().await;
-
-    let ipc_ctx = ctx.clone();
-    let mut ipc_handle = tokio::spawn(async move { run_ipc_server(ipc_ctx).await });
-
-    let ipc_result = tokio::select! {
+    let mut stopping = stop.subscribe();
+    let result = tokio::select! {
         biased;
-        _ = stop_notify.notified() => {
-            info!("Service stop signal received, shutting down active sessions...");
-            Ok(())
-        }
-        join_res = &mut ipc_handle => {
-            match join_res {
-                Ok(inner) => inner,
-                Err(e) => Err(anyhow::anyhow!("IPC server task panicked: {}", e)),
-            }
-        }
+        _ = stopping.wait_for(|requested| *requested) => Ok(()),
+        result = run_ipc_server(ctx.clone(), ready) => result,
     };
-
-    if ipc_result.is_ok() {
-        ctx.do_disconnect().await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), ipc_handle).await;
+    stop.send_replace(true);
+    let cleanup = ctx.do_disconnect().await;
+    match (result, cleanup) {
+        (Err(server), Err(teardown)) => bail!("IPC: {server:#}; shutdown: {teardown:#}"),
+        (server, teardown) => server.and(teardown),
     }
-
-    ipc_result
 }
 
 fn main() -> Result<()> {
@@ -894,9 +995,9 @@ fn main() -> Result<()> {
             .enable_all()
             .build()
             .context("Failed to build Tokio multi-threaded runtime for console mode")?;
-        let stop_notify = Arc::new(Notify::new());
+        let stop_notify = watch::channel(false).0;
 
-        let res = rt.block_on(async_main(stop_notify, true));
+        let res = rt.block_on(async_main(stop_notify, true, || Ok(())));
         drop(guard);
         return res;
     }
@@ -910,8 +1011,8 @@ fn main() -> Result<()> {
             .enable_all()
             .build()
             .context("Failed to build Tokio multi-threaded runtime for fallback mode")?;
-        let stop_notify = Arc::new(Notify::new());
-        let res = rt.block_on(async_main(stop_notify, true));
+        let stop_notify = watch::channel(false).0;
+        let res = rt.block_on(async_main(stop_notify, true, || Ok(())));
         drop(guard);
         return res;
     }
@@ -929,14 +1030,14 @@ fn my_service_main(_arguments: Vec<OsString>) {
     };
     use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 
-    let stop_notify = Arc::new(Notify::new());
+    let stop_notify = watch::channel(false).0;
     let stop_notify_clone = stop_notify.clone();
 
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
         match control_event {
             ServiceControl::Stop | ServiceControl::Shutdown => {
                 info!("Windows Service stop/shutdown event received");
-                stop_notify_clone.notify_waiters();
+                stop_notify_clone.send_replace(true);
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -952,15 +1053,18 @@ fn my_service_main(_arguments: Vec<OsString>) {
         }
     };
 
-    let _ = status_handle.set_service_status(ServiceStatus {
+    if let Err(e) = status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Running,
-        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        current_state: ServiceState::StartPending,
+        controls_accepted: ServiceControlAccept::empty(),
         exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::default(),
+        checkpoint: 1,
+        wait_hint: Duration::from_secs(30),
         process_id: None,
-    });
+    }) {
+        error!("Cannot report START_PENDING: {e}");
+        return;
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -982,7 +1086,21 @@ fn my_service_main(_arguments: Vec<OsString>) {
         }
     };
 
-    let svc_res = rt.block_on(async_main(stop_notify, false));
+    let svc_res = rt.block_on(async_main(stop_notify, false, || {
+        status_handle.set_service_status(ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: ServiceState::Running,
+            controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+            exit_code: ServiceExitCode::Win32(0),
+            checkpoint: 0,
+            wait_hint: Duration::default(),
+            process_id: None,
+        })?;
+        Ok(())
+    }));
+    if let Err(e) = &svc_res {
+        error!("Service failed: {e:#}");
+    }
     let exit_code = if svc_res.is_ok() {
         ServiceExitCode::Win32(0)
     } else {
@@ -998,4 +1116,89 @@ fn my_service_main(_arguments: Vec<OsString>) {
         wait_hint: Duration::default(),
         process_id: None,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_params() -> ConnectTunnelParams {
+        serde_json::from_value(json!({
+            "profile_name": "latest", "core_kind": "sing-box", "config_content": "{}",
+            "config_filename": "config.json", "core_args": [], "server_host": "example.org",
+            "server_ips": [], "dns_servers": [], "kill_switch": false, "tun_enabled": false
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_sticky_and_session_scoped() {
+        let mut state = ServiceState::default();
+        let (first, mut dns) = state.begin_session().unwrap();
+        let mut watchdog = dns.clone();
+        assert!(state.is_current(first));
+        state.cancel_session();
+        let (next, mut new_dns) = state.begin_session().unwrap();
+        assert!(next > first);
+        assert!(!state.is_current(first));
+        assert!(state.is_current(next));
+        assert!(dns.changed().await.is_err());
+        assert!(watchdog.changed().await.is_err());
+        assert!(!new_dns.has_changed().unwrap());
+        state.cancel_session();
+        assert!(new_dns.changed().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_transition_does_not_block_status_or_allow_a_late_connect() {
+        let ctx = ServiceContext::new(PathBuf::new());
+        let guard = ctx.transition.lock().await;
+        let mut state = ctx.state.lock().await;
+        state.auto_connect_on_boot = true;
+        state.last_connect_params = Some(test_params());
+        assert!(state.boot_params().is_some());
+        state.begin_session().unwrap();
+        assert!(state.boot_params().is_none());
+        // Keep this test isolated even on regressions in auto_connect.
+        state.last_connect_params = None;
+        state.cancel_session();
+        drop(state);
+        let boot = ctx.auto_connect();
+        tokio::pin!(boot);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut boot)
+            .await
+            .is_err());
+        let status = ctx
+            .handle_ipc(IpcRequest {
+                id: 1,
+                method: "GetStatus".into(),
+                params: None,
+            })
+            .await;
+        assert!(status.error.is_none());
+        drop(guard);
+        boot.await.unwrap();
+        assert_eq!(ctx.state.lock().await.session_id, 1);
+    }
+
+    #[tokio::test]
+    async fn atomic_config_preserves_latest_params_and_previous_file_on_failure() {
+        let dir = std::env::temp_dir().join(format!("buster-config-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let ctx = ServiceContext::new(dir.clone());
+        ctx.save_config(&ServiceConfig::default()).await.unwrap();
+        let params = test_params();
+        ctx.state.lock().await.last_connect_params = Some(params);
+        ctx.set_auto_connect(true).await.unwrap();
+        let saved = ctx.load_config().await;
+        assert!(saved.auto_connect_on_boot);
+        assert_eq!(saved.last_connect_params.unwrap().profile_name, "latest");
+        let temp = ctx.config_file().with_extension("json.tmp");
+        assert!(!temp.exists());
+        tokio::fs::create_dir(&temp).await.unwrap();
+        assert!(ctx.set_auto_connect(false).await.is_err());
+        assert!(ctx.load_config().await.auto_connect_on_boot);
+        assert!(ctx.state.lock().await.auto_connect_on_boot);
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
 }

@@ -125,6 +125,11 @@ std::string FfiBridge::CheckUpdateJson() {
     return res.to_string();
 }
 
+std::string FfiBridge::PrepareNativeUpdateJson(const std::string& snapshot) {
+    FfiString res(buster_prepare_native_update_json(snapshot.c_str()));
+    return res.to_string();
+}
+
 std::string FfiBridge::DownloadUpdateJson(const std::string& targetDir) {
     FfiString res(buster_download_update_json(targetDir.c_str()));
     return res.to_string();

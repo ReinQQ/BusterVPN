@@ -2,7 +2,7 @@
 
 # BusterVPN
 
-![Version](https://img.shields.io/badge/version-2.1-blue)
+![Version](https://img.shields.io/badge/version-2.2-blue)
 ![Rust](https://img.shields.io/badge/Rust-2021%20Edition-orange?logo=rust)
 ![WinUI 3](https://img.shields.io/badge/WinUI%203-C%2B%2B%2FWinRT-0078D4?logo=windows)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%201809%2B%20%2F%2011%20(x64)-0078D6?logo=windows)
@@ -13,7 +13,7 @@ Built with C++/WinRT (Windows App SDK 1.6), a panic-safe Rust FFI bridge (`buste
 
 </div>
 
-## Architecture Overview (v2.1)
+## Architecture Overview (v2.2)
 
 BusterVPN decouples user-session UI and WinINET proxy operations from privileged adapter, routing, and firewall management:
 
@@ -66,10 +66,11 @@ BusterVPN decouples user-session UI and WinINET proxy operations from privileged
 ```
 
 1. **`winui-cpp` (`BusterVPN.exe` + `buster-app.exe` transition binary)**: Unpackaged WinUI 3 C++/WinRT popover inspired by Windows 11 Search. Supports native Mica/DesktopAcrylic backdrop fallback, taskbar-safe positioning, 8 Russian themes (including Light Mode «Единорог»), local `Inter` / `Unbounded` / `JetBrains Mono` typography, global `Alt+Shift+V` hotkey, tray icon, instant `ip`/`status`/`ping` quick commands, fuzzy RU/EN server search, Smart Connect, and UI lock on `TUN-режим` / `Системный прокси` whenever VPN is busy.
-2. **`crates/buster-ffi` (`buster_ffi.dll`)**: Panic-safe C ABI (`std::panic::catch_unwind`, UTF-8 JSON payloads, `buster_free_string`) exposing DPAPI stores, fuzzy search, Smart Connect, routing presets, `build_connect_params`, HKCU WinINET proxy management, IP/DNS/WebRTC leak diagnostics, conflict detection, maintenance actions, core verification, and backward-compatible `1.6.1 -> 2.0.0` transition updater (`docs/UPDATER_TRANSITION.md`).
+2. **`crates/buster-ffi` (`buster_ffi.dll`)**: Panic-safe C ABI (`std::panic::catch_unwind`, UTF-8 JSON payloads, `buster_free_string`) exposing DPAPI stores, fuzzy search, Smart Connect, routing presets, `build_connect_params`, HKCU WinINET proxy management, IP/DNS/WebRTC leak diagnostics, conflict detection, maintenance actions, core verification, and verified update staging ([updater contract](docs/UPDATER_TRANSITION.md)).
 3. **`crates/buster-service` (`buster-service.exe`)**: Privileged Windows Service (`LocalSystem`) managing Wintun TUN adapters, `/32` physical bypass routes, COM Windows Firewall Kill Switch, `sync_runtime_assets`, and `SafeJobObject` supervision over bounded Named Pipe IPC.
 4. **`crates/buster-ctl` (`busterctl.exe`)**: Lightweight CLI over Named Pipe IPC for headless automation and service management.
 5. **`crates/buster-core` & `crates/buster-windows`**: Shared protocol parsers, Sing-box/Xray config builders, fuzzy search, DPAPI persistence, Win32 Job Objects, COM firewall, and bounded IPC framing.
+6. **`crates/buster-updater` (`buster-updater.exe`)** performs native client replacement, SCM coordination, rollback and relaunch via the interactive desktop.
 
 ---
 
@@ -90,7 +91,7 @@ BusterVPN decouples user-session UI and WinINET proxy operations from privileged
 
 ### Build Steps
 
-1. **Build Rust workspace libraries, service, CLI, and FFI DLL:**
+1. **Build Rust workspace libraries, service, native updater, CLI, and FFI DLL:**
    ```powershell
    cargo test --workspace
    cargo build --release --workspace
@@ -105,6 +106,7 @@ Release outputs:
 - `winui-cpp\x64\Release\BusterVPN.exe` (with `buster-app.exe` copy, `buster_ffi.dll`, `resources.pri`, `assets\`, and WinAppSDK self-contained DLLs)
 - `target\release\buster_ffi.dll`
 - `target\release\buster-service.exe`
+- `target\release\buster-updater.exe` (also copied into the WinUI output with the service, CLI and all five core files)
 - `target\release\busterctl.exe`
 - `cores\` (`sing-box.exe`, `xray.exe`, `wintun.dll`, `geosite-ru.srs`, `geoip-ru.srs`)
 
@@ -122,11 +124,12 @@ BusterVPN/
 │   ├── buster-windows/              # Win32 APIs: Named Pipe IPC, SCM, DPAPI, JobObject, routes, diagnostics
 │   ├── buster-ffi/                  # C ABI DLL + header (crates/buster-ffi/include/buster_ffi.h)
 │   ├── buster-service/              # Privileged Windows Service (buster-service.exe)
+│   ├── buster-updater/              # Native GUI update runner and rollback tests
 │   └── buster-ctl/                  # CLI management tool (busterctl.exe)
 ├── winui-cpp/                       # Native WinUI 3 C++/WinRT popover client & NSIS hooks
 └── docs/
     ├── ARCHITECTURE.md              # Architectural specification and subsystem boundaries
-    └── UPDATER_TRANSITION.md        # 1.6.1 -> 2.0.0 transition update & user-data cleanup rules
+    └── UPDATER_TRANSITION.md        # v2.2 native updates and older transition packages
 ```
 
 ## License

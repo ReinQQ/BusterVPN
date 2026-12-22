@@ -66,28 +66,24 @@ pub fn sync_runtime_assets(
         push_unique(dir.clone());
     }
 
+    sync_from_directories(runtime_dir, &search_dirs)
+}
+
+fn sync_from_directories(runtime_dir: &Path, search_dirs: &[PathBuf]) -> Result<(), WindowsError> {
     for asset in RUNTIME_ASSETS {
         let dst = runtime_dir.join(asset);
-        let dst_len = dst.metadata().map(|m| m.len()).unwrap_or(0);
-        for cand in &search_dirs {
+        for cand in search_dirs {
             let src = cand.join(asset);
-            if src == dst || !src.is_file() {
+            if src == dst
+                || !src.try_exists().map_err(|e| {
+                    std::io::Error::new(e.kind(), format!("Inspect {}: {e}", src.display()))
+                })?
+            {
                 continue;
             }
-            let src_len = src.metadata().map(|m| m.len()).unwrap_or(0);
-            if dst_len == 0 || dst_len != src_len {
-                if std::fs::copy(&src, &dst).is_ok() {
-                    tracing::info!(
-                        "Synchronized runtime asset '{}' ({} bytes) from {}",
-                        asset,
-                        src_len,
-                        src.display()
-                    );
-                    break;
-                }
-            } else {
-                break;
-            }
+            buster_core::services::UpdaterService::sync_asset(&src, &dst)
+                .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+            break;
         }
     }
 
@@ -139,7 +135,7 @@ pub async fn wait_for_sidecar_ready(
     }
 
     let stderr = sidecar.recent_stderr();
-    let _ = sidecar.terminate();
+    sidecar.terminate().await?;
     let msg = if stderr.is_empty() {
         format!("xray.exe did not start listening on 127.0.0.1:{} within timeout", port)
     } else {
@@ -286,15 +282,36 @@ impl CoreProcessManager {
             .unwrap_or_default()
     }
 
-    /// Synchronous kill wrapper for cleanup during Drop/disconnect.
-    pub fn terminate(&mut self) -> Result<(), WindowsError> {
-        let _ = self.child.start_kill();
-        let _ = self.job.terminate(1);
-        tracing::warn!("Terminated core process PID {}", self.pid);
+    pub async fn terminate(&mut self) -> Result<(), WindowsError> {
+        let mut errors = Vec::new();
+        let exited = match self.child.try_wait() {
+            Ok(status) => status.is_some(),
+            Err(e) => {
+                errors.push(format!("try_wait: {e}"));
+                false
+            }
+        };
+        if !exited {
+            if let Err(e) = self.child.start_kill() {
+                errors.push(format!("start_kill: {e}"));
+            }
+            if let Err(e) = self.job.terminate(1) {
+                errors.push(format!("TerminateJobObject: {e}"));
+            }
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(4), self.child.wait()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => errors.push(format!("wait: {e}")),
+            Err(_) => errors.push("exit timeout (4s)".into()),
+        }
+        if !errors.is_empty() {
+            return Err(
+                std::io::Error::other(format!("PID {}: {}", self.pid, errors.join("; "))).into(),
+            );
+        }
         Ok(())
     }
 
-    /// Returns the PID of the spawned core process.
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -349,6 +366,25 @@ mod tests {
             }
             other => panic!("Unexpected error: {:?}", other),
         }
+    }
+
+    #[test]
+    fn same_length_asset_changes_are_synced_and_failures_are_reported() {
+        let base = std::env::temp_dir().join(format!("sync-hash-{}", std::process::id()));
+        let src = base.join("cores");
+        let dst = base.join("runtime");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let name = "geosite-ru.srs";
+        std::fs::write(src.join(name), b"new").unwrap();
+        std::fs::write(dst.join(name), b"old").unwrap();
+        sync_from_directories(&dst, std::slice::from_ref(&src)).unwrap();
+        assert_eq!(std::fs::read(dst.join(name)).unwrap(), b"new");
+        std::fs::remove_file(dst.join(name)).unwrap();
+        std::fs::create_dir(dst.join(name)).unwrap();
+        let err = sync_from_directories(&dst, &[src]).unwrap_err();
+        assert!(err.to_string().contains(name));
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

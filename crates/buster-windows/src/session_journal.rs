@@ -55,9 +55,10 @@ impl SessionJournal {
     }
 
     /// Clears the crash journal when the core terminates cleanly.
-    pub fn clear(&self) {
-        if self.journal_path.exists() {
-            let _ = std::fs::remove_file(&self.journal_path);
+    pub fn clear(&self) -> Result<(), WindowsError> {
+        match std::fs::remove_file(&self.journal_path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
         }
     }
 
@@ -84,7 +85,7 @@ impl SessionJournal {
         };
 
         if !is_pid_running(entry.process_id) {
-            self.clear();
+            self.clear()?;
             return Ok(false);
         }
 
@@ -94,7 +95,7 @@ impl SessionJournal {
                 entry.process_id,
                 entry.core_path
             );
-            self.clear();
+            self.clear()?;
             return Ok(false);
         }
 
@@ -106,7 +107,7 @@ impl SessionJournal {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
 
-        self.clear();
+        self.clear()?;
         Ok(true)
     }
 
@@ -160,6 +161,7 @@ fn process_matches_expected_path(pid: u32, expected_core_path: &str) -> bool {
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
+    // SAFETY: The process handle is closed after the query, and len is the UTF-16 buffer capacity.
     let running_path = unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return false;

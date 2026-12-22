@@ -5,11 +5,12 @@ members = [
     "crates/buster-service",
     "crates/buster-ctl",
     "crates/buster-ffi",
+    "crates/buster-updater",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 authors = ["BusterVPN Team"]
 license = "MIT"
@@ -40,5 +41,5 @@ sha2 = "0.10"
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = true

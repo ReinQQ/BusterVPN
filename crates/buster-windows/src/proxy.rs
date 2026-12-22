@@ -1,5 +1,5 @@
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -16,40 +16,19 @@ pub const DEFAULT_HTTP_PORT: u16 = 10809;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const INTERNET_SETTINGS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
-/// Robustly and unconditionally disables Windows System Proxy:
-/// 1. Sets ProxyEnable = 0 in HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings.
-/// 2. Clears ProxyServer to "".
-/// 3. Broadcasts INTERNET_OPTION_SETTINGS_CHANGED and INTERNET_OPTION_REFRESH to all WinINet clients.
-/// 4. Executes `netsh winhttp reset proxy` to ensure system services do not retain dead proxy ports.
-/// 5. Removes stale proxy recovery journal.
-pub fn disable_system_proxy(journal_path: Option<&Path>) -> Result<(), WindowsError> {
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    if let Ok((key, _)) = hkcu.create_subkey(INTERNET_SETTINGS_KEY) {
-        let _ = key.set_value("ProxyEnable", &0u32);
-        let _ = key.set_value("ProxyServer", &"");
-        let _ = key.set_value("ProxyOverride", &"");
+static PROXY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn optional<T>(value: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match value {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
+}
 
-    // Broadcast WinINet options to all running applications (Browsers, Discord, Steam, etc.)
-    unsafe {
-        let _ = InternetSetOptionW(None, INTERNET_OPTION_SETTINGS_CHANGED, None, 0);
-        let _ = InternetSetOptionW(None, INTERNET_OPTION_REFRESH, None, 0);
-    }
-
-    // Reset WinHTTP proxy for system-level services asynchronously to eliminate network teardown hangs
-    let _ = Command::new("netsh")
-        .args(["winhttp", "reset", "proxy"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-
-    if let Some(path) = journal_path {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-
-    tracing::info!("Guaranteed system proxy reset: ProxyEnable=0, ProxyServer='', WinINet refreshed, WinHTTP reset");
-    Ok(())
+enum ProxyAction {
+    Restore(ProxyBackupJournal),
+    ForceReset,
 }
 
 pub const DEFAULT_BYPASS_ENTRIES: &[&str] = &[
@@ -145,18 +124,16 @@ impl SystemProxyManager {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let (key, _) = hkcu.create_subkey(INTERNET_SETTINGS_KEY)?;
 
-        // If an orphaned journal exists, restore first to preserve original user settings
-        if self.journal_path.exists() {
-            let _ = self.restore_internal(&key);
-        }
+        let _guard = PROXY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.restore_internal(false, Self::apply_action)?;
 
         // Snapshot current user settings before modifying
         let backup = ProxyBackupJournal {
-            proxy_enable: key.get_value("ProxyEnable").ok(),
-            proxy_server: key.get_value("ProxyServer").ok(),
-            proxy_override: key.get_value("ProxyOverride").ok(),
-            auto_config_url: key.get_value("AutoConfigURL").ok(),
-            auto_detect: key.get_value("AutoDetect").ok(),
+            proxy_enable: optional(key.get_value("ProxyEnable"))?,
+            proxy_server: optional(key.get_value("ProxyServer"))?,
+            proxy_override: optional(key.get_value("ProxyOverride"))?,
+            auto_config_url: optional(key.get_value("AutoConfigURL"))?,
+            auto_detect: optional(key.get_value("AutoDetect"))?,
             applied_proxy_server: proxy_server.clone(),
             applied_at_utc: Utc::now(),
         };
@@ -170,7 +147,7 @@ impl SystemProxyManager {
         key.set_value("ProxyOverride", &proxy_override)?;
 
         // Disable PAC and WPAD temporarily while VPN proxy is active
-        let _ = key.delete_value("AutoConfigURL");
+        optional(key.delete_value("AutoConfigURL"))?;
         key.set_value("AutoDetect", &0u32)?;
 
         // Notify WinINET consumers (Edge, Chrome, System services) immediately
@@ -180,81 +157,81 @@ impl SystemProxyManager {
         Ok(())
     }
 
-    /// Restores the original proxy settings and removes the recovery journal.
     pub fn disable(&self) -> Result<(), WindowsError> {
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        if let Ok(key) = hkcu.open_subkey_with_flags(INTERNET_SETTINGS_KEY, KEY_READ | KEY_WRITE) {
-            let _ = self.restore_internal(&key);
-        }
-
-        // Guaranteed fallback reset ensuring ProxyEnable=0, ProxyServer="", and WinINET/WinHTTP notified
-        disable_system_proxy(Some(&self.journal_path))
+        self.recover_if_needed().map(|_| ())
     }
 
-    /// Recovers system proxy settings if an orphaned journal was left by a previous crash.
     pub fn recover_if_needed(&self) -> Result<bool, WindowsError> {
-        if self.journal_path.exists() {
-            tracing::warn!(
-                "Found stale system proxy journal at '{}'. Restoring user settings...",
-                self.journal_path.display()
-            );
-            self.disable()?;
-            return Ok(true);
-        }
+        let _guard = PROXY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.restore_internal(false, Self::apply_action)
+    }
 
-        // Also check if registry has stale 127.0.0.1 proxy enabled without a journal
+    /// Explicit maintenance only. Never infer ownership from a loopback address.
+    pub fn force_reset(&self) -> Result<(), WindowsError> {
+        let _guard = PROXY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.restore_internal(true, Self::apply_action).map(|_| ())
+    }
+
+    fn restore_internal(
+        &self,
+        force: bool,
+        apply: impl FnOnce(ProxyAction) -> Result<(), WindowsError>,
+    ) -> Result<bool, WindowsError> {
+        if force {
+            apply(ProxyAction::ForceReset)?;
+        } else if let Some(content) = optional(std::fs::read(&self.journal_path))? {
+            let backup = serde_json::from_slice(&content)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            apply(ProxyAction::Restore(backup))?;
+        } else {
+            return Ok(false);
+        }
+        optional(std::fs::remove_file(&self.journal_path))?;
+        Ok(true)
+    }
+
+    fn apply_action(action: ProxyAction) -> Result<(), WindowsError> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        if let Ok(key) = hkcu.open_subkey_with_flags(INTERNET_SETTINGS_KEY, KEY_READ) {
-            let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
-            let server: String = key.get_value("ProxyServer").unwrap_or_default();
-            if enabled == 1 && (server.contains("127.0.0.1") || server.contains("localhost")) {
-                tracing::warn!("System proxy was left enabled pointing to localhost; applying guaranteed reset");
-                let _ = disable_system_proxy(None);
-                return Ok(true);
+        let key = hkcu.open_subkey_with_flags(INTERNET_SETTINGS_KEY, KEY_READ | KEY_WRITE)?;
+        match action {
+            ProxyAction::Restore(backup) => {
+                let current: Option<String> = optional(key.get_value("ProxyServer"))?;
+                if current.as_deref() != Some(&backup.applied_proxy_server)
+                    && current != backup.proxy_server
+                {
+                    tracing::info!("Proxy changed outside BusterVPN, leaving user settings intact");
+                    return Ok(());
+                }
+                fn restore<T: winreg::types::ToRegValue>(
+                    key: &RegKey,
+                    name: &str,
+                    value: Option<T>,
+                ) -> std::io::Result<()> {
+                    match value {
+                        Some(value) => key.set_value(name, &value),
+                        None => optional(key.delete_value(name)).map(|_| ()),
+                    }
+                }
+                restore(&key, "ProxyServer", backup.proxy_server)?;
+                restore(&key, "ProxyOverride", backup.proxy_override)?;
+                restore(&key, "AutoConfigURL", backup.auto_config_url)?;
+                restore(&key, "AutoDetect", backup.auto_detect)?;
+                restore(&key, "ProxyEnable", backup.proxy_enable)?;
+            }
+            ProxyAction::ForceReset => {
+                key.set_value("ProxyEnable", &0u32)?;
+                key.set_value("ProxyServer", &"")?;
+                key.set_value("ProxyOverride", &"")?;
+                let status = Command::new("netsh")
+                    .args(["winhttp", "reset", "proxy"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()?;
+                if !status.success() {
+                    return Err(std::io::Error::other(format!("WinHTTP reset: {status}")).into());
+                }
             }
         }
-
-        Ok(false)
-    }
-
-    fn restore_internal(&self, key: &RegKey) -> Result<(), WindowsError> {
-        if !self.journal_path.exists() {
-            // Default cleanup: simply disable proxy
-            key.set_value("ProxyEnable", &0u32)?;
-            return Ok(());
-        }
-
-        let content = std::fs::read_to_string(&self.journal_path)?;
-        let backup: ProxyBackupJournal = serde_json::from_str(&content)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-        if let Some(enable) = backup.proxy_enable {
-            key.set_value("ProxyEnable", &enable)?;
-        } else {
-            let _ = key.delete_value("ProxyEnable");
-        }
-
-        if let Some(server) = backup.proxy_server {
-            key.set_value("ProxyServer", &server)?;
-        } else {
-            let _ = key.delete_value("ProxyServer");
-        }
-
-        if let Some(override_val) = backup.proxy_override {
-            key.set_value("ProxyOverride", &override_val)?;
-        } else {
-            let _ = key.delete_value("ProxyOverride");
-        }
-
-        if let Some(auto_url) = backup.auto_config_url {
-            key.set_value("AutoConfigURL", &auto_url)?;
-        }
-
-        if let Some(auto_detect) = backup.auto_detect {
-            key.set_value("AutoDetect", &auto_detect)?;
-        }
-
-        Ok(())
+        Self::notify_wininet()
     }
 
     fn write_journal(&self, backup: &ProxyBackupJournal) -> Result<(), WindowsError> {
@@ -273,8 +250,9 @@ impl SystemProxyManager {
 
     /// Notifies WinINET to refresh options immediately without rebooting or restarting browsers.
     pub fn notify_wininet() -> Result<(), WindowsError> {
+        // SAFETY: Both global WinINET notifications take a null buffer of length zero.
         unsafe {
-            let _ = InternetSetOptionW(None, INTERNET_OPTION_SETTINGS_CHANGED, None, 0);
+            InternetSetOptionW(None, INTERNET_OPTION_SETTINGS_CHANGED, None, 0)?;
             InternetSetOptionW(None, INTERNET_OPTION_REFRESH, None, 0)?;
         }
         Ok(())
@@ -295,8 +273,54 @@ mod tests {
     }
 
     #[test]
+    fn journal_restore_and_explicit_reset_are_exclusive() {
+        let path = std::env::temp_dir().join(format!("proxy-test-{}.json", std::process::id()));
+        let manager = SystemProxyManager::new(&path);
+        let backup = ProxyBackupJournal {
+            proxy_enable: Some(1),
+            proxy_server: Some("example:8080".into()),
+            proxy_override: None,
+            auto_config_url: None,
+            auto_detect: None,
+            applied_proxy_server: "127.0.0.1:8080".into(),
+            applied_at_utc: Utc::now(),
+        };
+        manager.write_journal(&backup).unwrap();
+        assert!(manager
+            .restore_internal(false, |_| Err(std::io::Error::other("busy").into()))
+            .is_err());
+        assert!(path.exists());
+        assert!(manager
+            .restore_internal(false, |action| {
+                let ProxyAction::Restore(saved) = action else {
+                    panic!("unexpected reset")
+                };
+                assert_eq!(saved.proxy_server, backup.proxy_server);
+                Ok(())
+            })
+            .unwrap());
+        assert!(!path.exists());
+        assert!(!manager
+            .restore_internal(false, |_| panic!("no journal"))
+            .unwrap());
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(manager
+            .restore_internal(false, |_| panic!("invalid journal"))
+            .is_err());
+        assert!(path.exists());
+        manager
+            .restore_internal(true, |action| {
+                assert!(matches!(action, ProxyAction::ForceReset));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "changes the live Windows proxy"]
     fn test_disable_system_proxy_guaranteed() {
-        let res = disable_system_proxy(None);
+        let res = SystemProxyManager::new(std::env::temp_dir().join("proxy-live-test.json"))
+            .force_reset();
         assert!(res.is_ok());
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);

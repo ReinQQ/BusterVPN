@@ -1,16 +1,16 @@
 //! Core engine integrity verification and dual-channel auto-updater.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tracing::{info, warn};
 
 pub const PRIMARY_MANIFEST_URL: &str = "https://vpn.buster.gripe/updates/manifest.json";
 pub const FALLBACK_MANIFEST_URL: &str = "https://buster.gripe/updates/manifest.json";
-pub const CURRENT_VERSION: &str = "2.1";
+pub const CURRENT_VERSION: &str = "2.2";
 
 pub const CORE_COMPONENTS: &[&str] = &[
     "sing-box.exe",
@@ -20,10 +20,14 @@ pub const CORE_COMPONENTS: &[&str] = &[
     "geoip-ru.srs",
 ];
 
-pub const DEFAULT_GEOIP_SHA256: &str = "ce90dc02a81528109c99d769e1f8fe3071ded6b02a574f31e62d8f4eee312563";
-pub const DEFAULT_GEOSITE_SHA256: &str = "9ee94acb06e2f795831fb1589c0dc7af9242b0fb8d9196afd981b915b1097ed3";
-pub const DEFAULT_GEOIP_RU_SRS_SHA256: &str = "e24dc7cc17aee4d935a2c9636bdc039845cbfc5d90022e6d51345dc81dcb8697";
-pub const DEFAULT_GEOSITE_RU_SRS_SHA256: &str = "1e8a975a299059cbb79d0dd61af60b6e2fd5ff59223457a6b66797adcf49da3e";
+pub const DEFAULT_GEOIP_SHA256: &str =
+    "ce90dc02a81528109c99d769e1f8fe3071ded6b02a574f31e62d8f4eee312563";
+pub const DEFAULT_GEOSITE_SHA256: &str =
+    "9ee94acb06e2f795831fb1589c0dc7af9242b0fb8d9196afd981b915b1097ed3";
+pub const DEFAULT_GEOIP_RU_SRS_SHA256: &str =
+    "e24dc7cc17aee4d935a2c9636bdc039845cbfc5d90022e6d51345dc81dcb8697";
+pub const DEFAULT_GEOSITE_RU_SRS_SHA256: &str =
+    "1e8a975a299059cbb79d0dd61af60b6e2fd5ff59223457a6b66797adcf49da3e";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreManifestItem {
@@ -65,6 +69,7 @@ pub struct ClientUpdateStatus {
     pub current_version: String,
     pub latest_version: String,
     pub download_url: Option<String>,
+    pub sha256: Option<String>,
     pub release_notes: Option<String>,
 }
 
@@ -95,7 +100,7 @@ impl UpdaterService {
             .no_deflate()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
-            .user_agent("BusterVPN-Updater/2.1");
+            .user_agent("BusterVPN-Updater/2.2");
 
         if no_proxy {
             builder = builder.no_proxy();
@@ -118,24 +123,27 @@ impl UpdaterService {
 
         for url in urls {
             for (use_direct, http) in [(false, &self.client), (true, &self.direct_client)] {
-                let res = http
-                    .get(url)
-                    .timeout(Duration::from_secs(10))
-                    .send()
-                    .await;
+                let res = http.get(url).timeout(Duration::from_secs(10)).send().await;
                 match res {
                     Ok(resp) => {
                         let status = resp.status();
                         if !status.is_success() {
                             last_err = format!("{} returned HTTP {}", url, status);
-                            warn!("Manifest fetch failed (direct={}): {}", use_direct, last_err);
+                            warn!(
+                                "Manifest fetch failed (direct={}): {}",
+                                use_direct, last_err
+                            );
                             continue;
                         }
                         match resp.json::<UpdateManifest>().await {
                             Ok(manifest) => return Ok(manifest),
                             Err(e) => {
-                                last_err = format!("Failed to decode manifest JSON from {}: {}", url, e);
-                                warn!("Manifest decode failed (direct={}): {}", use_direct, last_err);
+                                last_err =
+                                    format!("Failed to decode manifest JSON from {}: {}", url, e);
+                                warn!(
+                                    "Manifest decode failed (direct={}): {}",
+                                    use_direct, last_err
+                                );
                             }
                         }
                     }
@@ -175,7 +183,8 @@ impl UpdaterService {
                             match resp.bytes().await {
                                 Ok(bytes) => return Ok(bytes.to_vec()),
                                 Err(e) => {
-                                    last_err = format!("Error reading response body from {}: {}", url, e);
+                                    last_err =
+                                        format!("Error reading response body from {}: {}", url, e);
                                     warn!(
                                         "Download attempt {}/{} for {} (direct={}) failed: {}",
                                         attempt, MAX_ATTEMPTS, label, use_direct, last_err
@@ -228,12 +237,46 @@ impl UpdaterService {
         Ok(format!("{:x}", hash))
     }
 
+    fn replace_asset(
+        destination: &Path,
+        write: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<()> {
+        let temp = destination.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        if let Err(e) = write(&temp).and_then(|_| std::fs::rename(&temp, destination)) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e).with_context(|| format!("Failed to install {}", destination.display()));
+        }
+        Ok(())
+    }
+
+    pub fn sync_asset(source: &Path, destination: &Path) -> Result<()> {
+        if source == destination {
+            return Ok(());
+        }
+        if let (Ok(src), Ok(dst)) = (
+            Self::calculate_sha256(source),
+            Self::calculate_sha256(destination),
+        ) {
+            if src == dst {
+                return Ok(());
+            }
+        }
+        Self::replace_asset(destination, |temp| std::fs::copy(source, temp).map(|_| ()))
+            .with_context(|| {
+                format!(
+                    "Failed to sync {} to {}",
+                    source.display(),
+                    destination.display()
+                )
+            })
+    }
+
     /// Verifies the presence and hashes of all 5 active core components (sing-box.exe, xray.exe, wintun.dll, geosite-ru.srs, geoip-ru.srs).
     pub async fn check_cores(
         &self,
         cores_dir: &Path,
         runtime_dir: Option<&Path>,
-    ) -> CoresIntegrityReport {
+    ) -> Result<CoresIntegrityReport> {
         let manifest = self.fetch_manifest().await.ok();
         let manifest_is_current_or_newer = manifest.as_ref().is_some_and(|m| {
             parse_version_tuple(&m.version) >= parse_version_tuple(CURRENT_VERSION)
@@ -249,7 +292,7 @@ impl UpdaterService {
                 if r_path.is_file() {
                     (r_path.clone(), true)
                 } else if cores_path.is_file() {
-                    let _ = std::fs::copy(&cores_path, r_path);
+                    Self::sync_asset(&cores_path, r_path)?;
                     (r_path.clone(), true)
                 } else {
                     (r_path.clone(), false)
@@ -275,7 +318,7 @@ impl UpdaterService {
             };
 
             // Only enforce remote manifest hashes when the remote manifest is for the current or newer version;
-            // an older published manifest (e.g. 1.6.1 vs local 2.1) must never flag newer bundled SRS files as outdated.
+            // an older published manifest (e.g. 1.6.1 vs local 2.2) must never flag newer bundled SRS files as outdated.
             let expected_hash = if manifest_is_current_or_newer {
                 manifest
                     .as_ref()
@@ -289,9 +332,9 @@ impl UpdaterService {
             let hash_matches = match (&current_hash, &expected_hash) {
                 (Some(curr), Some(exp)) => {
                     curr.eq_ignore_ascii_case(exp)
-                        || bundled_default_hash
-                            .as_deref()
-                            .is_some_and(|def| curr.eq_ignore_ascii_case(def) && !manifest_is_current_or_newer)
+                        || bundled_default_hash.as_deref().is_some_and(|def| {
+                            curr.eq_ignore_ascii_case(def) && !manifest_is_current_or_newer
+                        })
                 }
                 (Some(_), None) => true,
                 _ => false,
@@ -311,16 +354,17 @@ impl UpdaterService {
         }
 
         let message = if all_valid {
-            "Все исполняемые ядра и базы маршрутизации проверены и соответствуют манифесту".to_string()
+            "Все исполняемые ядра и базы маршрутизации проверены и соответствуют манифесту"
+                .to_string()
         } else {
             "Обнаружены отсутствующие или требующие обновления компоненты ядер".to_string()
         };
 
-        CoresIntegrityReport {
+        Ok(CoresIntegrityReport {
             all_valid,
             items,
             message,
-        }
+        })
     }
 
     /// Downloads and updates any missing or corrupted cores according to the manifest or fallback registry.
@@ -333,9 +377,11 @@ impl UpdaterService {
         let manifest_is_current_or_newer = manifest.as_ref().is_some_and(|m| {
             parse_version_tuple(&m.version) >= parse_version_tuple(CURRENT_VERSION)
         });
-        let _ = std::fs::create_dir_all(cores_dir);
+        std::fs::create_dir_all(cores_dir)
+            .with_context(|| format!("Create {}", cores_dir.display()))?;
         if let Some(r_dir) = runtime_dir {
-            let _ = std::fs::create_dir_all(r_dir);
+            std::fs::create_dir_all(r_dir)
+                .with_context(|| format!("Create {}", r_dir.display()))?;
         }
 
         let candidate_dirs = [
@@ -358,7 +404,10 @@ impl UpdaterService {
                         "geosite.dat" => Some(DEFAULT_GEOSITE_SHA256.to_lowercase()),
                         _ => None,
                     };
-                    (format!("https://vpn.buster.gripe/updates/cores/{}", name), default_hash)
+                    (
+                        format!("https://vpn.buster.gripe/updates/cores/{}", name),
+                        default_hash,
+                    )
                 }
             } else {
                 let default_hash = match name {
@@ -379,82 +428,23 @@ impl UpdaterService {
             let dest_cores = cores_dir.join(name);
             let dest_runtime = runtime_dir.map(|r| r.join(name));
 
-            let mut valid_locally = false;
-            if let Some(ref exp) = expected_hash {
-                let matches_hash = |h: &str| h.eq_ignore_ascii_case(exp);
-
-                if let Some(ref r_path) = dest_runtime {
-                    if r_path.is_file() {
-                        if let Ok(h) = Self::calculate_sha256(r_path) {
-                            if matches_hash(&h) {
-                                valid_locally = true;
-                                if !dest_cores.is_file() {
-                                    let _ = std::fs::copy(r_path, &dest_cores);
-                                }
-                            }
-                        }
-                    }
+            let valid = |path: &Path| match &expected_hash {
+                Some(hash) => {
+                    Self::calculate_sha256(path).is_ok_and(|h| h.eq_ignore_ascii_case(hash))
                 }
-                if !valid_locally && dest_cores.is_file() {
-                    if let Ok(h) = Self::calculate_sha256(&dest_cores) {
-                        if matches_hash(&h) {
-                            valid_locally = true;
-                            if let Some(ref r_path) = dest_runtime {
-                                let _ = std::fs::copy(&dest_cores, r_path);
-                            }
-                        }
-                    }
-                }
-                if !valid_locally {
-                    for cand in &candidate_dirs {
-                        let cand_file = cand.join(name);
-                        if cand_file.is_file() {
-                            if let Ok(h) = Self::calculate_sha256(&cand_file) {
-                                if matches_hash(&h) {
-                                    valid_locally = true;
-                                    let _ = std::fs::copy(&cand_file, &dest_cores);
-                                    if let Some(ref r_path) = dest_runtime {
-                                        let _ = std::fs::copy(&cand_file, r_path);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                None => path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0),
+            };
+            // The installed copy wins when offline and there is no manifest hash.
+            let local = std::iter::once(dest_cores.clone())
+                .chain(dest_runtime.iter().cloned())
+                .chain(candidate_dirs.iter().skip(1).map(|dir| dir.join(name)))
+                .find(|path| valid(path));
+            if let Some(source) = local {
+                Self::sync_asset(&source, &dest_cores)?;
+                if let Some(path) = &dest_runtime {
+                    Self::sync_asset(&source, path)?;
                 }
             } else {
-                // No pinned hash (e.g. manifest older than current client): accept any non-empty local binary
-                // and synchronize between cores_dir and runtime_dir without needlessly redownloading.
-                if let Some(ref r_path) = dest_runtime {
-                    if r_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                        valid_locally = true;
-                        if !dest_cores.is_file() {
-                            let _ = std::fs::copy(r_path, &dest_cores);
-                        }
-                    }
-                }
-                if !valid_locally && dest_cores.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                    valid_locally = true;
-                    if let Some(ref r_path) = dest_runtime {
-                        let _ = std::fs::copy(&dest_cores, r_path);
-                    }
-                }
-                if !valid_locally {
-                    for cand in &candidate_dirs {
-                        let cand_file = cand.join(name);
-                        if cand_file.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                            valid_locally = true;
-                            let _ = std::fs::copy(&cand_file, &dest_cores);
-                            if let Some(ref r_path) = dest_runtime {
-                                let _ = std::fs::copy(&cand_file, r_path);
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if !valid_locally {
                 info!("Downloading core component '{}' from {}", name, target_url);
 
                 let bytes = self.download_core_component(name, &target_url).await?;
@@ -473,18 +463,9 @@ impl UpdaterService {
                     }
                 }
 
-                let temp_cores = cores_dir.join(format!("{}.tmp", name));
-                std::fs::write(&temp_cores, &bytes)
-                    .with_context(|| format!("Failed to write temp core file: {:?}", temp_cores))?;
-                let _ = std::fs::remove_file(&dest_cores);
-                std::fs::rename(&temp_cores, &dest_cores)
-                    .with_context(|| format!("Failed to replace core in cores_dir: {:?}", dest_cores))?;
-
-                if let Some(ref r_path) = dest_runtime {
-                    let temp_runtime = r_path.with_extension("tmp");
-                    let _ = std::fs::write(&temp_runtime, &bytes);
-                    let _ = std::fs::remove_file(r_path);
-                    let _ = std::fs::rename(&temp_runtime, r_path);
+                Self::replace_asset(&dest_cores, |temp| std::fs::write(temp, &bytes))?;
+                if let Some(path) = &dest_runtime {
+                    Self::sync_asset(&dest_cores, path)?;
                 }
 
                 info!("Successfully verified and installed component: {}", name);
@@ -508,79 +489,116 @@ impl UpdaterService {
             let _ = std::fs::remove_file(progdata);
         }
 
-        Ok(self.check_cores(cores_dir, runtime_dir).await)
+        self.check_cores(cores_dir, runtime_dir).await
     }
 
     /// Compares current version with manifest and returns update info.
     pub async fn check_client_update(&self) -> Result<ClientUpdateStatus> {
         let manifest = self.fetch_manifest().await?;
-        let current_tuple = parse_version_tuple(CURRENT_VERSION).unwrap_or((1, 3, 1));
-        let latest_tuple = parse_version_tuple(&manifest.version).unwrap_or(current_tuple);
-        let update_available = latest_tuple > current_tuple;
-
-        Ok(ClientUpdateStatus {
-            update_available,
-            current_version: CURRENT_VERSION.to_string(),
-            latest_version: manifest.version,
-            download_url: manifest.download_url,
-            release_notes: manifest.release_notes,
-        })
+        ClientUpdateStatus::from_manifest(manifest)
     }
 
-    /// Downloads and verifies the update archive into `target_dir` without exiting the process.
-    pub async fn download_client_update_to_dir(&self, target_dir: &Path) -> Result<DownloadedUpdateInfo> {
-        let manifest = self.fetch_manifest().await?;
-        let download_url = manifest
-            .download_url
-            .context("No downloadUrl specified in manifest")?;
-        let expected_sha256 = manifest
-            .sha256
-            .context("No sha256 specified in manifest for update")?;
-
-        std::fs::create_dir_all(target_dir)
-            .with_context(|| format!("Failed to create target directory {:?}", target_dir))?;
-
-        let fallback_url = download_url.replace("https://vpn.buster.gripe/", "https://buster.gripe/");
-        let mut urls = vec![download_url.clone()];
-        if fallback_url != download_url {
-            urls.push(fallback_url);
+    pub async fn download_client_update_to_dir(
+        &self,
+        target_dir: &Path,
+        pin: &ClientUpdateStatus,
+    ) -> Result<DownloadedUpdateInfo> {
+        use tokio::io::AsyncWriteExt;
+        anyhow::ensure!(
+            pin.update_available
+                && pin.current_version == CURRENT_VERSION
+                && parse_version_tuple(&pin.latest_version) > parse_version_tuple(CURRENT_VERSION),
+            "Stale update target"
+        );
+        let download_url = pin.download_url.as_deref().context("Missing downloadUrl")?;
+        let expected = pin.sha256.as_deref().context("Missing SHA-256")?;
+        anyhow::ensure!(
+            expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid SHA-256"
+        );
+        let url = reqwest::Url::parse(download_url)?;
+        anyhow::ensure!(
+            url.scheme() == "https" || (cfg!(test) && url.host_str() == Some("127.0.0.1")),
+            "HTTPS update URL required"
+        );
+        std::fs::create_dir_all(target_dir)?;
+        let tmp = target_dir.join("update.zip.tmp");
+        let zip = target_dir.join("update.zip");
+        // The FFI serializes preparations. Discard an interrupted previous transfer.
+        if tmp.try_exists()? {
+            std::fs::remove_file(&tmp)?;
         }
-
-        let bytes = self
-            .download_bytes_with_retry(&urls, "client update package")
-            .await?;
-
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        let downloaded_hash = format!("{:x}", hasher.finalize());
-
-        let zip_path = target_dir.join("update.zip");
-        if !downloaded_hash.eq_ignore_ascii_case(&expected_sha256) {
-            let _ = std::fs::remove_file(&zip_path);
-            bail!(
-                "SHA-256 mismatch for update ZIP: expected {}, got {}",
-                expected_sha256,
-                downloaded_hash
-            );
+        let mut urls = vec![download_url.to_owned()];
+        if let Some(path) = download_url.strip_prefix("https://vpn.buster.gripe/") {
+            urls.push(format!("https://buster.gripe/{path}"));
         }
-
-        let tmp_zip_path = target_dir.join("update.zip.tmp");
-        std::fs::write(&tmp_zip_path, &bytes)
-            .with_context(|| format!("Failed to write temp update package to {:?}", tmp_zip_path))?;
-        if let Err(e) = std::fs::remove_file(&zip_path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                let _ = std::fs::remove_file(&tmp_zip_path);
-                return Err(e).with_context(|| format!("Failed to replace existing {:?}", zip_path));
+        let mut failure = None;
+        for attempt in 0..3 {
+            for url in &urls {
+                for client in [&self.client, &self.direct_client] {
+                    let file = tokio::fs::File::create_new(&tmp).await?;
+                    let _cleanup = TemporaryZip(&tmp);
+                    let stream = async {
+                        let mut file = file;
+                        let mut response = client
+                            .get(url)
+                            .timeout(Duration::from_secs(300))
+                            .send()
+                            .await?
+                            .error_for_status()?;
+                        let mut hash = Sha256::new();
+                        while let Some(chunk) = response.chunk().await? {
+                            file.write_all(&chunk).await?;
+                            hash.update(&chunk);
+                        }
+                        file.flush().await?;
+                        file.sync_all().await?;
+                        Ok::<_, anyhow::Error>(format!("{:x}", hash.finalize()))
+                    };
+                    match stream.await {
+                        Ok(sha256) => {
+                            anyhow::ensure!(
+                                sha256.eq_ignore_ascii_case(expected),
+                                "Update ZIP SHA-256 mismatch"
+                            );
+                            std::fs::rename(&tmp, &zip)?;
+                            return Ok(DownloadedUpdateInfo {
+                                version: pin.latest_version.clone(),
+                                download_url: download_url.into(),
+                                sha256,
+                                zip_path: zip.to_string_lossy().into_owned(),
+                            });
+                        }
+                        Err(e) => failure = Some(e),
+                    }
+                }
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
-        std::fs::rename(&tmp_zip_path, &zip_path)
-            .with_context(|| format!("Failed to finalize update package at {:?}", zip_path))?;
+        Err(failure.context("No update endpoint")?).context("Downloading pinned update")
+    }
+}
 
-        Ok(DownloadedUpdateInfo {
-            version: manifest.version,
-            download_url,
-            sha256: downloaded_hash,
-            zip_path: zip_path.to_string_lossy().to_string(),
+struct TemporaryZip<'a>(&'a Path);
+impl Drop for TemporaryZip<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
+impl ClientUpdateStatus {
+    fn from_manifest(manifest: UpdateManifest) -> Result<Self> {
+        let current = parse_version_tuple(CURRENT_VERSION).context("Invalid client version")?;
+        let latest = parse_version_tuple(&manifest.version).context("Invalid manifest version")?;
+        Ok(Self {
+            update_available: latest > current,
+            current_version: CURRENT_VERSION.into(),
+            latest_version: manifest.version,
+            download_url: manifest.download_url,
+            sha256: manifest.sha256,
+            release_notes: manifest.release_notes,
         })
     }
 }
@@ -598,7 +616,7 @@ fn validate_archive_entry_path(entry: &str) -> Result<()> {
         bail!("Unsafe drive-qualified path in update archive: {}", trimmed);
     }
     for segment in trimmed.split(['/', '\\']) {
-        if segment == ".." {
+        if segment.contains(':') || (segment != "." && segment.ends_with([' ', '.'])) {
             bail!("Unsafe path traversal in update archive: {}", trimmed);
         }
     }
@@ -665,6 +683,24 @@ pub fn extract_update_zip(zip_path: &Path, staging_dir: &Path) -> Result<PathBuf
         bail!("Update archive is empty: {:?}", zip_path);
     }
 
+    // bsdtar lists file types in the first column. Refuse links and special files
+    // before extraction, including links inside the single-root wrapper directory.
+    let mut types = std::process::Command::new(&tar_exe);
+    types.arg("-tvf").arg(zip_path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        types.creation_flags(0x0800_0000);
+    }
+    let report = types.output()?;
+    let listing = String::from_utf8_lossy(&report.stdout);
+    anyhow::ensure!(
+        report.status.success()
+            && listing.lines().count() == entry_count
+            && listing.lines().all(|line| line.starts_with(['-', 'd'])),
+        "Archive must contain only regular files and directories"
+    );
+
     let mut extract_cmd = std::process::Command::new(&tar_exe);
     extract_cmd
         .arg("-xf")
@@ -685,6 +721,7 @@ pub fn extract_update_zip(zip_path: &Path, staging_dir: &Path) -> Result<PathBuf
         bail!("Failed to extract update archive: {}", stderr.trim());
     }
 
+    super::native_update::check_tree(staging_dir)?;
     let effective_root = if staging_dir.join("BusterVPN.exe").is_file()
         || staging_dir.join("buster-app.exe").is_file()
     {
@@ -845,8 +882,14 @@ mod tests {
 
     #[test]
     fn test_default_dat_hashes() {
-        assert_eq!(DEFAULT_GEOIP_SHA256, "ce90dc02a81528109c99d769e1f8fe3071ded6b02a574f31e62d8f4eee312563");
-        assert_eq!(DEFAULT_GEOSITE_SHA256, "9ee94acb06e2f795831fb1589c0dc7af9242b0fb8d9196afd981b915b1097ed3");
+        assert_eq!(
+            DEFAULT_GEOIP_SHA256,
+            "ce90dc02a81528109c99d769e1f8fe3071ded6b02a574f31e62d8f4eee312563"
+        );
+        assert_eq!(
+            DEFAULT_GEOSITE_SHA256,
+            "9ee94acb06e2f795831fb1589c0dc7af9242b0fb8d9196afd981b915b1097ed3"
+        );
     }
 
     #[test]
@@ -860,18 +903,24 @@ mod tests {
 
     #[test]
     fn test_current_version() {
-        assert_eq!(CURRENT_VERSION, "2.1");
-        assert_eq!(parse_version_tuple(CURRENT_VERSION), Some((2, 1, 0)));
+        assert_eq!(CURRENT_VERSION, "2.2");
+        assert_eq!(parse_version_tuple(CURRENT_VERSION), Some((2, 2, 0)));
     }
 
     #[test]
     fn test_manifest_endpoints() {
-        assert_eq!(PRIMARY_MANIFEST_URL, "https://vpn.buster.gripe/updates/manifest.json");
-        assert_eq!(FALLBACK_MANIFEST_URL, "https://buster.gripe/updates/manifest.json");
-        assert!(parse_version_tuple("2.1") > parse_version_tuple("2.0.0"));
-        assert_eq!(parse_version_tuple("2.1"), parse_version_tuple("2.1.0"));
-        assert!(parse_version_tuple("2.1.1") > parse_version_tuple(CURRENT_VERSION));
-        assert!(parse_version_tuple("2.2") > parse_version_tuple(CURRENT_VERSION));
+        assert_eq!(
+            PRIMARY_MANIFEST_URL,
+            "https://vpn.buster.gripe/updates/manifest.json"
+        );
+        assert_eq!(
+            FALLBACK_MANIFEST_URL,
+            "https://buster.gripe/updates/manifest.json"
+        );
+        assert!(parse_version_tuple("2.2") > parse_version_tuple("2.1"));
+        assert_eq!(parse_version_tuple("2.2"), parse_version_tuple("2.2.0"));
+        assert!(parse_version_tuple("2.2.1") > parse_version_tuple(CURRENT_VERSION));
+        assert!(parse_version_tuple("2.3") > parse_version_tuple(CURRENT_VERSION));
         assert!(parse_version_tuple("2.0.0") > parse_version_tuple("1.6.1"));
     }
 
@@ -886,33 +935,6 @@ mod tests {
         assert!(validate_archive_entry_path("/etc/passwd").is_err());
         assert!(validate_archive_entry_path(r"\Windows\System32\cmd.exe").is_err());
         assert!(validate_archive_entry_path(r"C:\Temp\evil.exe").is_err());
-    }
-
-    #[test]
-    fn test_transition_update_bat_safety_invariants() {
-        let bat = generate_transition_update_bat(
-            4242,
-            Path::new(r"C:\Users\Test User\AppData\Local\Temp\BusterVPN_Update\staging"),
-            Path::new(r"C:\Program Files\BusterVPN"),
-            Path::new(r"C:\Program Files\BusterVPN\BusterVPN.exe"),
-            true,
-        );
-        assert!(bat.contains("chcp 65001 >nul"));
-        assert!(bat.contains("if exist \"C:\\Users\\Test User\\AppData\\Local\\Temp\\BusterVPN_Update\\staging\\buster-service.exe\""));
-        assert!(bat.contains("sc.exe stop BusterVPNService"));
-        assert!(bat.contains("sc.exe start BusterVPNService"));
-        assert!(bat.contains("tasklist /FI \"PID eq %PARENT_PID%\""));
-        assert!(bat.contains("if errorlevel 1"));
-        assert!(bat.contains("xcopy /y /e /i /q"));
-        assert!(bat.contains("start \"\" /D \"C:\\Program Files\\BusterVPN\" \"C:\\Program Files\\BusterVPN\\BusterVPN.exe\""));
-        assert!(bat.contains("BusterVPN_Update\\update.zip"));
-        assert!(bat.contains("buster-app.exe"));
-        assert!(bat.contains("hysteria.exe"));
-        assert!(bat.contains("EBWebView"));
-        assert!(!bat.contains("profiles.dat"));
-        assert!(!bat.contains("subscriptions.dat"));
-        assert!(!bat.contains("settings.json"));
-        assert!(!bat.contains("xray.exe"));
     }
 
     #[cfg(windows)]
@@ -935,20 +957,79 @@ mod tests {
             .args(["-a", "-cf"])
             .arg(&zip_path)
             .arg("-C")
-            .arg(&src)
-            .arg(".")
+            .arg(&base)
+            .arg("src")
             .status()
             .expect("create zip via bsdtar");
         assert!(status.success(), "bsdtar zip creation failed");
 
         let eff = extract_update_zip(&zip_path, &staging).expect("extract_update_zip");
+        assert_eq!(eff, staging.join("src"));
         assert!(eff.join("BusterVPN.exe").is_file());
         assert!(eff.join("cores").join("sing-box.exe").is_file());
-        assert!(!eff.join("settings.json").exists(), "settings.json must be stripped");
-        assert!(!eff.join("profiles.dat").exists(), "profiles.dat must be stripped");
-        assert!(!eff.join("subscriptions.dat").exists(), "subscriptions.dat must be stripped");
+        assert!(
+            !eff.join("settings.json").exists(),
+            "settings.json must be stripped"
+        );
+        assert!(
+            !eff.join("profiles.dat").exists(),
+            "profiles.dat must be stripped"
+        );
+        assert!(
+            !eff.join("subscriptions.dat").exists(),
+            "subscriptions.dat must be stripped"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn pinned_stream_keeps_previous_zip_on_mismatch() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = server.local_addr()?;
+        let task = tokio::spawn(async move {
+            for body in ["DATA", "FAIL"] {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(buf[..n].starts_with(b"GET /pinned.zip "));
+                let response=format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nZIP\r\n4\r\n{body}\r\n0\r\n\r\n");
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let mut manifest = UpdateManifest {
+            version: "2.2.1".into(),
+            download_url: Some(format!("http://{addr}/pinned.zip")),
+            sha256: Some(format!("{:x}", Sha256::digest(b"ZIPDATA"))),
+            release_notes: None,
+            cores: HashMap::new(),
+        };
+        let pin = ClientUpdateStatus::from_manifest(manifest.clone())?;
+        manifest.version = "2.3".into();
+        manifest.download_url = None;
+        assert_ne!(pin.latest_version, manifest.version);
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir)?;
+        let zip = dir.join("update.zip");
+        std::fs::write(&zip, b"previous")?;
+        let svc = UpdaterService {
+            client: UpdaterService::build_http_client(true),
+            ..Default::default()
+        };
+        let info = svc.download_client_update_to_dir(&dir, &pin).await?;
+        assert_eq!(info.version, "2.2.1");
+        assert_eq!(std::fs::read(&zip)?, b"ZIPDATA");
+        let error = svc
+            .download_client_update_to_dir(&dir, &pin)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("SHA-256 mismatch"));
+        assert!(!dir.join("update.zip.tmp").exists());
+        assert_eq!(std::fs::read(zip)?, b"ZIPDATA");
+        task.await?;
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -958,14 +1039,18 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock server");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
         let addr = listener.local_addr().expect("local addr");
         let counter = Arc::new(AtomicUsize::new(0));
         let counter_srv = counter.clone();
 
         let server_task = tokio::spawn(async move {
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
                 let idx = counter_srv.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 1024];
@@ -973,7 +1058,8 @@ mod tests {
                     let resp = if idx < 4 {
                         b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
                     } else {
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nPAYLOAD".to_vec()
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nPAYLOAD"
+                            .to_vec()
                     };
                     let _ = socket.write_all(&resp).await;
                 });
@@ -989,11 +1075,15 @@ mod tests {
         assert_eq!(bytes, b"PAYLOAD");
         assert_eq!(counter.load(Ordering::SeqCst), 5);
 
-        let listener_err = TcpListener::bind("127.0.0.1:0").await.expect("bind 404 server");
+        let listener_err = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 404 server");
         let addr_err = listener_err.local_addr().expect("404 addr");
         let err_server = tokio::spawn(async move {
             loop {
-                let Ok((mut socket, _)) = listener_err.accept().await else { break };
+                let Ok((mut socket, _)) = listener_err.accept().await else {
+                    break;
+                };
                 tokio::spawn(async move {
                     let mut buf = [0u8; 1024];
                     let _ = socket.read(&mut buf).await;

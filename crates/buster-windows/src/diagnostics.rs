@@ -1,14 +1,13 @@
 //! Windows conflict detection and maintenance helpers.
 
 use std::path::Path;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::WindowsError;
 use crate::firewall::{list_present_kill_switch_rules, FirewallKillSwitch};
 use crate::ipc::{WindowsServiceManager, WindowsServiceState};
-use crate::proxy::disable_system_proxy;
+use crate::proxy::SystemProxyManager;
 use crate::routes::flush_dns_cache;
 use crate::running_processes::find_running_processes_by_names;
 
@@ -25,7 +24,7 @@ pub struct ConflictReport {
 }
 
 /// Checks for third-party VPN/DNS software conflicts and distinguishes active vs orphaned Kill Switch rules.
-pub fn check_system_conflicts(tunnel_active: bool) -> ConflictReport {
+pub fn check_system_conflicts(tunnel_active: bool) -> anyhow::Result<ConflictReport> {
     let conflicting_processes =
         find_running_processes_by_names(CONFLICTING_PROCESS_NAMES).unwrap_or_default();
 
@@ -36,17 +35,17 @@ pub fn check_system_conflicts(tunnel_active: bool) -> ConflictReport {
         (Vec::new(), present_rules)
     };
 
-    let service_state = WindowsServiceManager::query_status();
+    let service_state = WindowsServiceManager::query_status()?;
     let has_conflicts =
         !conflicting_processes.is_empty() || !orphaned_kill_switch_rules.is_empty();
 
-    ConflictReport {
+    Ok(ConflictReport {
         conflicting_processes,
         active_kill_switch_rules,
         orphaned_kill_switch_rules,
         service_state,
         has_conflicts,
-    }
+    })
 }
 
 /// Locates `buster-service.exe` in standard install or development locations.
@@ -86,39 +85,44 @@ pub fn run_maintenance_action(action: &str, app_data_dir: &Path) -> Result<Strin
                 WindowsError::ProcessStart("Не найден buster-service.exe для установки службы".to_string())
             })?;
             WindowsServiceManager::install_service(&svc_exe).map_err(|e| {
-                WindowsError::ProcessStart(format!("Не удалось установить BusterVPNService: {}", e))
+                WindowsError::ProcessStart(format!(
+                    "Не удалось установить BusterVPNService: {:#}",
+                    e
+                ))
             })?;
-            let _ = WindowsServiceManager::start_service();
-            Ok(format!("Служба BusterVPNService установлена ({})", svc_exe.display()))
+            WindowsServiceManager::start_service()
+                .map_err(|e| WindowsError::ProcessStart(format!("{e:#}")))?;
+            Ok(format!(
+                "Служба BusterVPNService установлена ({})",
+                svc_exe.display()
+            ))
         }
         "start_service" => {
             WindowsServiceManager::start_service().map_err(|e| {
-                WindowsError::ProcessStart(format!("Не удалось запустить BusterVPNService: {}", e))
+                WindowsError::ProcessStart(format!(
+                    "Не удалось запустить BusterVPNService: {:#}",
+                    e
+                ))
             })?;
             Ok("Служба BusterVPNService запущена".to_string())
         }
         "restart_service" => {
-            let _ = WindowsServiceManager::stop_service();
-            for _ in 0..20 {
-                if WindowsServiceManager::query_status() == WindowsServiceState::Stopped {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(250));
-            }
-            WindowsServiceManager::start_service().map_err(|e| {
-                WindowsError::ProcessStart(format!("Failed to start BusterVPNService: {}", e))
-            })?;
-            Ok("BusterVPNService restarted".to_string())
+            WindowsServiceManager::restart_service()
+                .map_err(|e| WindowsError::ProcessStart(format!("{e:#}")))?;
+            Ok("BusterVPNService restart requested".to_string())
         }
         "flush_dns_wininet" => {
-            flush_dns_cache();
-            disable_system_proxy(Some(&app_data_dir.join("proxy_journal.json")))?;
+            flush_dns_cache()?;
+            SystemProxyManager::new(app_data_dir.join("proxy_journal.json")).force_reset()?;
             Ok("Flushed DNS cache and reset WinINET proxy".to_string())
         }
         "clean_killswitch_rules" => {
-            let ks = FirewallKillSwitch::new(app_data_dir.join("killswitch_journal.json"));
-            let _ = ks.disable();
-            ks.cleanup_all()?;
+            // The service owns the firewall journal in ProgramData, not the UI data folder.
+            let root = std::env::var_os("ProgramData")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+            FirewallKillSwitch::new(root.join("BusterVPN").join("killswitch_journal.json"))
+                .disable()?;
             Ok("Cleaned up BusterVPN_KS_* firewall rules".to_string())
         }
         "enable_autostart" => {
@@ -142,7 +146,7 @@ mod tests {
 
     #[test]
     fn test_check_system_conflicts_returns_report() {
-        let rep = check_system_conflicts(true);
+        let rep = check_system_conflicts(true).unwrap();
         assert!(rep.orphaned_kill_switch_rules.is_empty());
     }
 

@@ -15,6 +15,11 @@
 #include <commdlg.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <winsvc.h>
+#include <fstream>
+#include <ctime>
+#include <stdexcept>
 
 #include <algorithm>
 #include <cctype>
@@ -482,104 +487,137 @@ BitmapImage ResolveCachedFlagBitmap(const std::wstring& fullPath, int decodeW = 
 }
 
 std::filesystem::path ResolveCurrentAppDirectory() {
-    wchar_t exePath[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-        return std::filesystem::path(exePath).parent_path();
-    }
-    return std::filesystem::current_path();
+    std::wstring path(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (!length || length >= path.size()) throw std::runtime_error("GetModuleFileNameW failed");
+    path.resize(length);
+    const auto dir = std::filesystem::path(path).parent_path();
+    if (!dir.is_absolute()) throw std::runtime_error("Invalid application path");
+    return dir;
 }
 
-std::filesystem::path ResolveUpdateRootDirectory() {
-    wchar_t tempPath[MAX_PATH]{};
-    const DWORD len = GetTempPathW(MAX_PATH, tempPath);
-    if (len > 0 && len < MAX_PATH) {
-        return std::filesystem::path(tempPath) / L"BusterVPN_Update";
+std::filesystem::path LocalUpdateData() {
+    PWSTR local = nullptr;
+    check_hresult(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local));
+    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> guard(local, CoTaskMemFree);
+    return std::filesystem::path(local);
+}
+
+void LogUpdateError(const std::string& message) noexcept {
+    try {
+        const auto dir = LocalUpdateData() / L"BusterVPN" / L"logs";
+        std::filesystem::create_directories(dir);
+        JsonObject entry;
+        entry.Insert(L"stage", JsonValue::CreateStringValue(L"winui"));
+        entry.Insert(L"timestamp", JsonValue::CreateNumberValue(static_cast<double>(std::time(nullptr))));
+        entry.Insert(L"message", JsonValue::CreateStringValue(ToHString(message)));
+        std::ofstream(dir / L"updater.log", std::ios::app | std::ios::binary) << ToUtf8(entry.Stringify()) << '\n';
+    } catch (...) {
+        ::BusterVPN::StartupLog::Info("Unable to append updater.log");
     }
-    return std::filesystem::path(L"BusterVPN_Update");
 }
 
 bool IsDirectoryWritable(const std::filesystem::path& dir) {
     const auto probe = dir / (L".buster_upd_probe_" + std::to_wstring(GetCurrentProcessId()));
-    HANDLE h = CreateFileW(
-        probe.c_str(),
-        GENERIC_WRITE,
-        0,
-        nullptr,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
-        nullptr
-    );
-    if (h != INVALID_HANDLE_VALUE) {
-        CloseHandle(h);
-        return true;
-    }
-    return false;
+    HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
 }
 
-bool LaunchUpdateScriptDetached(
-    const std::filesystem::path& batPath,
-    const std::filesystem::path& workDir,
-    const std::filesystem::path& targetDir,
-    std::string& outError
-) {
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(batPath, ec)) {
-        outError = "Updater script not found: " + ::BusterVPN::WideToUtf8(batPath.wstring());
-        return false;
+struct ServiceHandle {
+    SC_HANDLE value;
+    ~ServiceHandle() { if (value) CloseServiceHandle(value); }
+};
+
+bool ServiceRequiresElevation() {
+    ServiceHandle scm{ OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT) };
+    if (!scm.value) return true;
+    ServiceHandle svc{ OpenServiceW(scm.value, L"BusterVPNService",
+        SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_START) };
+    return !svc.value && GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST;
+}
+
+bool ServiceAbsentOrStopped() {
+    ServiceHandle scm{ OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT) };
+    if (!scm.value) return false;
+    ServiceHandle svc{ OpenServiceW(scm.value, L"BusterVPNService", SERVICE_QUERY_STATUS) };
+    if (!svc.value) return GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST;
+    SERVICE_STATUS status{};
+    return QueryServiceStatus(svc.value, &status) && status.dwCurrentState == SERVICE_STOPPED;
+}
+
+JsonObject RequireServiceResult(const ::BusterVPN::PipeResult& response) {
+    JsonObject env;
+    if (!response.ok() || !JsonObject::TryParse(ToHString(response.responseLine), env) ||
+        (env.HasKey(L"error") && env.Lookup(L"error").ValueType() != JsonValueType::Null) ||
+        !env.HasKey(L"result") || env.Lookup(L"result").ValueType() != JsonValueType::Object) {
+        throw std::runtime_error(response.errorMessage.empty() ? "VPN service request failed" : response.errorMessage);
     }
+    return env.GetNamedObject(L"result");
+}
 
-    wchar_t sysDir[MAX_PATH]{};
-    const UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
-    const std::filesystem::path cmdExe = (sysLen > 0 && sysLen < MAX_PATH)
-        ? (std::filesystem::path(sysDir) / L"cmd.exe")
-        : std::filesystem::path(L"cmd.exe");
-
-    const std::wstring params = L"/c \"\"" + batPath.wstring() + L"\"\"";
-    const std::wstring cwd = workDir.empty() ? std::filesystem::temp_directory_path(ec).wstring() : workDir.wstring();
-
-    if (IsDirectoryWritable(targetDir)) {
-        std::wstring fullCmd = L"\"" + cmdExe.wstring() + L"\" " + params;
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi{};
-        if (CreateProcessW(
-                cmdExe.c_str(),
-                fullCmd.data(),
-                nullptr,
-                nullptr,
-                FALSE,
-                CREATE_NO_WINDOW | DETACHED_PROCESS,
-                nullptr,
-                cwd.empty() ? nullptr : cwd.c_str(),
-                &si,
-                &pi)) {
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            return true;
+void DisconnectBeforeUpdate(bool active, bool en) {
+    try {
+        ::BusterVPN::PipeClient client;
+        auto reply = client.GetStatus();
+        if (!reply.ok() && !active && ServiceAbsentOrStopped()) {
+            if (::BusterVPN::FfiBridge::DisableWinInetProxy() != 0) throw std::runtime_error("WinINET rollback failed");
+            return;
         }
-        const DWORD err = GetLastError();
-        outError = "Failed to launch updater script (Win32 error " + std::to_string(err) + ")";
-        return false;
+        const auto state = RequireServiceResult(reply);
+        const auto status = ToUtf8(state.GetNamedString(L"status"));
+        if (EqualsIgnoreCase(status, "disconnecting")) throw std::runtime_error("VPN busy");
+        if (active || !EqualsIgnoreCase(status, "disconnected") || state.GetNamedBoolean(L"kill_switch", false)) {
+            const auto result = RequireServiceResult(client.DisconnectTunnel());
+            if (!result.GetNamedBoolean(L"success", false)) throw std::runtime_error("Disconnect rejected");
+        }
+        if (::BusterVPN::FfiBridge::DisableWinInetProxy() != 0) throw std::runtime_error("WinINET rollback failed");
+    } catch (...) {
+        throw std::runtime_error(en ? "Could not confirm VPN and proxy shutdown. Update stopped."
+            : "Не удалось подтвердить отключение VPN и прокси. Обновление остановлено.");
     }
+}
 
-    SHELLEXECUTEINFOW sei{};
-    sei.cbSize = sizeof(sei);
-    sei.lpVerb = L"runas";
-    sei.lpFile = cmdExe.c_str();
-    sei.lpParameters = params.c_str();
-    sei.lpDirectory = cwd.empty() ? nullptr : cwd.c_str();
-    sei.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&sei)) {
-        const DWORD err = GetLastError();
-        outError = (err == ERROR_CANCELLED)
-            ? "Elevation cancelled by user"
-            : "Failed to launch elevated updater script (Win32 error " + std::to_string(err) + ")";
-        return false;
+void LaunchNativeUpdate(const std::filesystem::path& runner, const std::filesystem::path& job,
+                        bool hasService, bool en) {
+    const bool needWrite = !IsDirectoryWritable(ResolveCurrentAppDirectory());
+    const bool needService = hasService && ServiceRequiresElevation();
+    const std::wstring args = L"--job \"" + job.wstring() + L"\"";
+    const auto cwd = runner.parent_path();
+    HANDLE process = nullptr;
+    if (needWrite || needService) {
+        SHELLEXECUTEINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        info.lpVerb = L"runas";
+        info.lpFile = runner.c_str();
+        info.lpParameters = args.c_str();
+        info.lpDirectory = cwd.c_str();
+        info.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&info)) {
+            if (GetLastError() == ERROR_CANCELLED) {
+                throw std::runtime_error(en ? "Elevation cancelled. The update is ready to retry."
+                    : "Запрос прав отменён. Обновление готово к повторной установке.");
+            }
+            throw_last_error();
+        }
+        process = info.hProcess;
+    } else {
+        std::wstring cmd = L"\"" + runner.wstring() + L"\" " + args;
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(runner.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                CREATE_NO_WINDOW, nullptr, cwd.c_str(), &startup, &pi)) throw_last_error();
+        CloseHandle(pi.hThread);
+        process = pi.hProcess;
     }
-    return true;
+    if (!process || process == INVALID_HANDLE_VALUE) throw std::runtime_error("Updater handle unavailable");
+    const DWORD wait = WaitForSingleObject(process, 250);
+    CloseHandle(process);
+    if (wait != WAIT_TIMEOUT) throw std::runtime_error("Updater exited before handoff");
 }
 
 } // namespace
@@ -608,7 +646,7 @@ MainWindow::MainWindow() {
             if (auto self = weak.get()) {
                 self->easterEggResetTimer_.Stop();
                 self->easterEggClicks_ = 0;
-                self->VersionBadgeText().Text(L"v2.1");
+                self->VersionBadgeText().Text(L"v2.2");
                 self->VersionBadgeBorder().BorderBrush(ThemeBrush(L"BusterSubtleBorderBrush"));
                 self->VersionBadgeText().Foreground(ThemeBrush(L"BusterTextSecondaryBrush"));
             }
@@ -678,7 +716,16 @@ MainWindow::MainWindow() {
         startupUpdateTimer_.Interval(std::chrono::seconds(5));
         startupUpdateTimer_.Tick([weak](auto const&, auto const&) {
             if (auto self = weak.get()) {
-                self->StartUpdateCheckAsync(true);
+                if (!self->updateInstallInFlight_.load() && self->preparedRunnerPath_.empty()) {
+                    try {
+                        std::error_code ec;
+                        const auto work = LocalUpdateData() / L"Temp" / L"BusterVPN_Update";
+                        std::filesystem::remove(work / L"buster-updater-runner.exe", ec);
+                    } catch (...) {
+                        LogUpdateError("Deferred runner cleanup failed");
+                    }
+                    self->StartUpdateCheckAsync(true);
+                }
             }
         });
         startupUpdateTimer_.Start();
@@ -934,6 +981,7 @@ MainWindow::MainWindow() {
             ::BusterVPN::WindowPositioner::RemoveMinSizeSubclass(hwnd_);
         });
 
+        ReadUpdateResult();
         PollServiceStatus();
         RunFuzzySearch("");
         LoadSubscriptionsAsync();
@@ -1962,7 +2010,7 @@ void MainWindow::OnBrandLogoClicked(IInspectable const&, PointerRoutedEventArgs 
         if (easterEggResetTimer_) {
             easterEggResetTimer_.Stop();
         }
-        VersionBadgeText().Text(L"v2.1");
+        VersionBadgeText().Text(L"v2.2");
         VersionBadgeBorder().BorderBrush(ThemeBrush(L"BusterSubtleBorderBrush"));
         VersionBadgeText().Foreground(ThemeBrush(L"BusterTextSecondaryBrush"));
         ::BusterVPN::MotionHelper::PlayCounterPillPop(VersionBadgeBorder());
@@ -3706,6 +3754,8 @@ void MainWindow::RenderCoresStatus() {
 }
 
 void MainWindow::RefreshServiceAndCoresAsync() {
+    if (updateInstallInFlight_.load() || actionInFlight_.load() || coreUpdateInFlight_.load() ||
+        coreVerificationInFlight_.exchange(true)) return;
     const bool active = EqualsIgnoreCase(currentStatus_, "connected");
     const std::string coresDir = ResolveCoresDirectory();
     auto weak = get_weak();
@@ -3715,6 +3765,7 @@ void MainWindow::RefreshServiceAndCoresAsync() {
         const std::string coresEnv = ::BusterVPN::FfiBridge::VerifyCoresJson(coresDir);
         queue.TryEnqueue([weak, conflictsEnv, coresEnv]() {
             if (auto self = weak.get()) {
+                self->coreVerificationInFlight_.store(false);
                 const auto lang = self->CurrentLang();
                 const auto& s = ::BusterVPN::Localization::Strings(lang);
 
@@ -4249,7 +4300,7 @@ void MainWindow::OnLangEnClicked(IInspectable const&, RoutedEventArgs const&) {
 }
 
 void MainWindow::ConnectProfileId(const std::string& profileId) {
-    if (actionInFlight_.exchange(true)) {
+    if (coreUpdateInFlight_.load() || updateInstallInFlight_.load() || actionInFlight_.exchange(true)) {
         return;
     }
     ClearError();
@@ -4431,8 +4482,7 @@ void MainWindow::OnPresetSelectedClicked(IInspectable const&, RoutedEventArgs co
 }
 
 void MainWindow::OnUpdateBannerActionClicked(IInspectable const&, RoutedEventArgs const&) {
-    SetActiveTab(ActiveTab::Settings);
-    RenderUpdateUiState();
+    StartUpdateInstallPipeline();
 }
 
 void MainWindow::OnDismissUpdateBannerClicked(IInspectable const&, RoutedEventArgs const&) {
@@ -4456,7 +4506,8 @@ void MainWindow::RenderUpdateUiState() {
         UpdateBannerText().Text(winrt::hstring(
             std::wstring(s.updateAvailablePrefix) + ::BusterVPN::Utf8ToWide(availableUpdateVersion_)
         ));
-        UpdateBannerActionButton().Content(box_value(s.updateBannerBtn));
+        UpdateBannerActionButton().Content(box_value(preparedRunnerPath_.empty() ? s.downloadUpdateBtn : s.applyUpdateBtn));
+        UpdateBannerActionButton().IsEnabled(!updateInstallInFlight_.load() && !updateCheckInFlight_.load());
         UpdateBannerCard().Visibility(Visibility::Visible);
     } else {
         UpdateBannerCard().Visibility(Visibility::Collapsed);
@@ -4523,7 +4574,7 @@ void MainWindow::RenderUpdateUiState() {
             DownloadUpdateButton().Visibility(Visibility::Visible);
             DownloadUpdateButton().IsEnabled(true);
             DownloadUpdateButton().Content(box_value(
-                !preparedUpdateBatPath_.empty() ? s.applyUpdateBtn : s.downloadUpdateBtn
+                !preparedRunnerPath_.empty() ? s.applyUpdateBtn : s.downloadUpdateBtn
             ));
         } else {
             DownloadUpdateButton().Visibility(Visibility::Collapsed);
@@ -4560,8 +4611,9 @@ void MainWindow::StartUpdateCheckAsync(bool silentIfErrorOrUpToDate) {
                 JsonObject env;
                 if (!JsonObject::TryParse(ToHString(envStr), env) ||
                     !env.GetNamedBoolean(L"ok", false)) {
+                    LogUpdateError(envStr);
                     if (!silentIfErrorOrUpToDate) {
-                        self->lastUpdateError_ = env.HasKey(L"error")
+                        self->lastUpdateError_ = env && env.HasKey(L"error")
                             ? ToUtf8(env.GetNamedString(L"error", L"Update check failed"))
                             : envStr;
                         self->updateState_ = UpdateState::Error;
@@ -4572,38 +4624,40 @@ void MainWindow::StartUpdateCheckAsync(bool silentIfErrorOrUpToDate) {
 
                 const auto data = env.GetNamedObject(L"data");
                 const bool avail = data.GetNamedBoolean(L"update_available", false);
-                const std::string latest = ToUtf8(data.GetNamedString(L"latest_version", L"2.1"));
+                const std::string latest = ToUtf8(data.GetNamedString(L"latest_version", L"2.2"));
                 const std::string notes = (data.HasKey(L"release_notes") &&
                                            data.Lookup(L"release_notes").ValueType() == JsonValueType::String)
                     ? ToUtf8(data.GetNamedString(L"release_notes", L""))
                     : std::string();
 
                 if (avail) {
-                    if (self->availableUpdateVersion_ != latest) {
+                    const auto snapshot = ToUtf8(data.Stringify());
+                    if (self->updateSnapshot_ != snapshot) {
                         self->updateBannerDismissed_ = false;
-                        self->downloadedUpdateZipPath_.clear();
-                        self->stagedUpdateDir_.clear();
-                        self->preparedUpdateBatPath_.clear();
+                        self->updateSnapshot_ = snapshot;
+                        self->preparedJobPath_.clear();
+                        self->preparedRunnerPath_.clear();
                     }
                     self->availableUpdateVersion_ = latest;
                     self->availableUpdateNotes_ = notes;
                     self->lastUpdateError_.clear();
-                    self->updateState_ = !self->preparedUpdateBatPath_.empty()
+                    self->updateState_ = !self->preparedRunnerPath_.empty()
                         ? UpdateState::ReadyToInstall
                         : UpdateState::Available;
                     self->RenderUpdateUiState();
                 } else {
                     self->availableUpdateVersion_.clear();
                     self->availableUpdateNotes_.clear();
-                    self->downloadedUpdateZipPath_.clear();
-                    self->stagedUpdateDir_.clear();
-                    self->preparedUpdateBatPath_.clear();
+                    self->updateSnapshot_.clear();
+                    self->preparedJobPath_.clear();
+                    self->preparedRunnerPath_.clear();
                     self->lastUpdateError_.clear();
                     self->updateState_ = UpdateState::Idle;
                     self->RenderUpdateUiState();
                     if (!silentIfErrorOrUpToDate) {
+                        const auto installed = ToUtf8(data.GetNamedString(L"current_version", L"2.2"));
                         self->UpdateStatusText().Text(ToHString(
-                            (en ? "Latest version installed (v" : "Установлена последняя версия (v") + latest + ")"
+                            (en ? "Latest version installed (v" : "Установлена последняя версия (v") + installed + ")"
                         ));
                     }
                 }
@@ -4612,154 +4666,110 @@ void MainWindow::StartUpdateCheckAsync(bool silentIfErrorOrUpToDate) {
     }).detach();
 }
 
-void MainWindow::LaunchPreparedUpdateAndQuit() {
-    if (preparedUpdateBatPath_.empty()) {
-        return;
-    }
-
-    updateState_ = UpdateState::Installing;
-    RenderUpdateUiState();
-
-    const std::filesystem::path batPath = ::BusterVPN::Utf8ToWide(preparedUpdateBatPath_);
-    const std::filesystem::path targetDir = ResolveCurrentAppDirectory();
-    std::error_code ec;
-    const std::filesystem::path workDir = std::filesystem::temp_directory_path(ec);
-
-    std::string launchErr;
-    if (!LaunchUpdateScriptDetached(batPath, workDir, targetDir, launchErr)) {
-        updateInstallInFlight_.store(false);
-        lastUpdateError_ = launchErr;
-        updateState_ = UpdateState::Error;
-        RenderUpdateUiState();
-        ShowError(launchErr);
-        return;
-    }
-
-    // Release SingleInstanceGuard cleanly via explicit shutdown so the new BusterVPN.exe starts cleanly.
-    PerformExplicitQuit();
-}
-
 void MainWindow::StartUpdateInstallPipeline() {
-    if (explicitQuitRequested_ || updateInstallInFlight_.exchange(true)) {
+    const bool en = CurrentLang() == ::BusterVPN::AppLang::En;
+    if (explicitQuitRequested_ || updateCheckInFlight_.load() || updateSnapshot_.empty() ||
+        updateInstallInFlight_.load()) return;
+    if (coreUpdateInFlight_.load() || coreVerificationInFlight_.load() || actionInFlight_.load() || EqualsIgnoreCase(currentStatus_, "disconnecting")) {
+        ShowError(en ? "Wait for the current operation to finish." : "Дождитесь завершения текущей операции.");
         return;
     }
-
-    if (updateState_ == UpdateState::ReadyToInstall && !preparedUpdateBatPath_.empty()) {
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(::BusterVPN::Utf8ToWide(preparedUpdateBatPath_), ec)) {
-            LaunchPreparedUpdateAndQuit();
-            return;
-        }
-        preparedUpdateBatPath_.clear();
-    }
-
-    const std::filesystem::path updateRoot = ResolveUpdateRootDirectory();
-    const std::string targetTempDir = ::BusterVPN::WideToUtf8(updateRoot.wstring());
-    const std::string stagingDir = ::BusterVPN::WideToUtf8((updateRoot / L"staging").wstring());
-    const std::string appDir = ::BusterVPN::WideToUtf8(ResolveCurrentAppDirectory().wstring());
-    const uint32_t currentPid = static_cast<uint32_t>(GetCurrentProcessId());
-
+    updateInstallInFlight_.store(true);
     lastUpdateError_.clear();
-    updateState_ = UpdateState::Downloading;
+    ClearError();
+    updateState_ = preparedRunnerPath_.empty() ? UpdateState::Downloading : UpdateState::Installing;
     RenderUpdateUiState();
 
     auto weak = get_weak();
     auto queue = DispatcherQueue();
-    std::thread([weak, queue, targetTempDir, stagingDir, appDir, currentPid]() {
-        auto failWith = [weak, queue](const std::string& msg) {
-            queue.TryEnqueue([weak, msg]() {
+    std::thread([weak, queue, en, snapshot = updateSnapshot_, runner = preparedRunnerPath_,
+                 job = preparedJobPath_, service = preparedHasService_, active = IsTunnelBusy() || serviceKillSwitchActive_]() mutable {
+        std::string error;
+        bool launched = false;
+        try {
+            winrt::init_apartment();
+            if (runner.empty() || !std::filesystem::is_regular_file(::BusterVPN::Utf8ToWide(runner)) ||
+                !std::filesystem::is_regular_file(::BusterVPN::Utf8ToWide(job))) {
+                runner.clear();
+                job.clear();
+                const auto raw = ::BusterVPN::FfiBridge::PrepareNativeUpdateJson(snapshot);
+                const auto env = JsonObject::Parse(ToHString(raw));
+                if (!env.GetNamedBoolean(L"ok", false)) {
+                    throw std::runtime_error(ToUtf8(env.GetNamedString(L"error", L"Update preparation failed")));
+                }
+                const auto data = env.GetNamedObject(L"data");
+                runner = ToUtf8(data.GetNamedString(L"runner_path"));
+                job = ToUtf8(data.GetNamedString(L"job_path"));
+                service = data.GetNamedBoolean(L"has_service");
+            }
+            queue.TryEnqueue([weak]() {
                 if (auto self = weak.get()) {
-                    self->updateInstallInFlight_.store(false);
-                    self->lastUpdateError_ = msg;
-                    self->updateState_ = UpdateState::Error;
+                    self->updateState_ = UpdateState::Installing;
                     self->RenderUpdateUiState();
-                    self->ShowError(msg);
                 }
             });
-        };
-
-        auto extractError = [](const std::string& raw, const wchar_t* fallback) -> std::string {
-            JsonObject obj;
-            if (JsonObject::TryParse(ToHString(raw), obj) && obj.HasKey(L"error")) {
-                return ToUtf8(obj.GetNamedString(L"error", fallback));
-            }
-            return raw.empty() ? ::BusterVPN::WideToUtf8(fallback) : raw;
-        };
-
-        // 1. Download & SHA-256 verify
-        const std::string dlStr = ::BusterVPN::FfiBridge::DownloadUpdateJson(targetTempDir);
-        JsonObject dlEnv;
-        if (!JsonObject::TryParse(ToHString(dlStr), dlEnv) || !dlEnv.GetNamedBoolean(L"ok", false)) {
-            failWith(extractError(dlStr, L"Update download failed"));
-            return;
+            DisconnectBeforeUpdate(active, en);
+            LaunchNativeUpdate(::BusterVPN::Utf8ToWide(runner), ::BusterVPN::Utf8ToWide(job), service, en);
+            launched = true;
+        } catch (const winrt::hresult_error& e) {
+            error = ToUtf8(e.message());
+        } catch (const std::exception& e) {
+            error = e.what();
+        } catch (...) {
+            error = en ? "Unexpected updater error" : "Непредвиденная ошибка обновления";
         }
-        const auto dlData = dlEnv.GetNamedObject(L"data");
-        const std::string zipPath = ToUtf8(dlData.GetNamedString(L"zip_path", L""));
-        if (zipPath.empty()) {
-            failWith("Update download succeeded without a zip_path");
-            return;
-        }
-
-        queue.TryEnqueue([weak, zipPath]() {
+        if (!launched && error.empty()) error = en ? "Update failed" : "Ошибка обновления";
+        if (!launched) LogUpdateError(error);
+        queue.TryEnqueue([weak, runner, job, service, error]() {
             if (auto self = weak.get()) {
-                self->downloadedUpdateZipPath_ = zipPath;
-                self->updateState_ = UpdateState::Extracting;
+                if (error.empty()) {
+                    self->PerformExplicitQuit(true);
+                    return;
+                }
+                self->updateInstallInFlight_.store(false);
+                self->preparedRunnerPath_ = runner;
+                self->preparedJobPath_ = job;
+                self->preparedHasService_ = service;
+                self->updateState_ = runner.empty() ? UpdateState::Error : UpdateState::ReadyToInstall;
+                self->lastUpdateError_ = error;
                 self->RenderUpdateUiState();
-            }
-        });
-
-        // 2. Zip-slip check & extract to staging directory
-        const std::string extStr = ::BusterVPN::FfiBridge::ExtractUpdateJson(zipPath, stagingDir);
-        JsonObject extEnv;
-        if (!JsonObject::TryParse(ToHString(extStr), extEnv) || !extEnv.GetNamedBoolean(L"ok", false)) {
-            failWith(extractError(extStr, L"Update extraction failed"));
-            return;
-        }
-        const std::string effectiveStaging = ToUtf8(
-            extEnv.GetNamedObject(L"data").GetNamedString(L"staging_dir", L"")
-        );
-        if (effectiveStaging.empty()) {
-            failWith("Update extraction returned empty staging_dir");
-            return;
-        }
-
-        // 3. Prepare update.bat
-        queue.TryEnqueue([weak]() {
-            if (auto self = weak.get()) {
-                self->UpdateStatusText().Text(
-                    ::BusterVPN::Localization::Strings(self->CurrentLang()).preparingUpdateStatus
-                );
-            }
-        });
-        const std::string batStr = ::BusterVPN::FfiBridge::PrepareTransitionUpdateJson(
-            effectiveStaging,
-            appDir,
-            currentPid,
-            false
-        );
-        JsonObject batEnv;
-        if (!JsonObject::TryParse(ToHString(batStr), batEnv) || !batEnv.GetNamedBoolean(L"ok", false)) {
-            failWith(extractError(batStr, L"Failed to prepare update script"));
-            return;
-        }
-        const std::string batPath = ToUtf8(
-            batEnv.GetNamedObject(L"data").GetNamedString(L"bat_path", L"")
-        );
-        if (batPath.empty()) {
-            failWith("Updater script generation returned empty bat_path");
-            return;
-        }
-
-        // 4. Hand off to UI thread to launch detached update.bat and exit cleanly.
-        queue.TryEnqueue([weak, effectiveStaging, batPath]() {
-            if (auto self = weak.get()) {
-                self->stagedUpdateDir_ = effectiveStaging;
-                self->preparedUpdateBatPath_ = batPath;
-                self->updateState_ = UpdateState::ReadyToInstall;
-                self->LaunchPreparedUpdateAndQuit();
+                self->ShowError(error);
+                self->PollServiceStatus();
             }
         });
     }).detach();
+}
+
+bool MainWindow::StartInTray() {
+    if (!trayAndHotkey_.HasTrayIcon()) return false;
+    HideToTray();
+    return true;
+}
+
+void MainWindow::ReadUpdateResult() {
+    try {
+        const auto local = LocalUpdateData();
+        const auto dir = local / L"BusterVPN" / L"logs";
+        const auto result = dir / L"last_update_result.json";
+        std::ifstream input(result, std::ios::binary);
+        if (!input) return;
+        const std::string raw((std::istreambuf_iterator<char>(input)), {});
+        input.close();
+        const auto data = JsonObject::Parse(ToHString(raw));
+        const auto status = data.GetNamedString(L"status");
+        if (status != L"failed" && status != L"rolled_back") return;
+        const bool en = CurrentLang() == ::BusterVPN::AppLang::En;
+        std::wstring msg = status == L"rolled_back"
+            ? (en ? L"Update rolled back" : L"Обновление отменено, восстановлена предыдущая версия")
+            : (en ? L"Update failed" : L"Ошибка обновления");
+        msg += L" (" + std::wstring(data.GetNamedString(L"stage", L"?")) + L"). ";
+        msg += (dir / L"updater.log").wstring();
+        ShowError(::BusterVPN::WideToUtf8(msg));
+        trayAndHotkey_.ShowNotification(L"BusterVPN", msg, true);
+        std::filesystem::rename(result, dir / L"last_update_result.seen.json");
+    } catch (...) {
+        LogUpdateError("Could not read or archive last_update_result.json");
+    }
 }
 
 void MainWindow::OnCheckUpdateClicked(IInspectable const&, RoutedEventArgs const&) {
@@ -4775,23 +4785,61 @@ void MainWindow::OnVerifyCoresClicked(IInspectable const&, RoutedEventArgs const
 }
 
 void MainWindow::OnUpdateCoresClicked(IInspectable const&, RoutedEventArgs const&) {
+    if (IsTunnelBusy() || actionInFlight_.load() || updateInstallInFlight_.load() ||
+        coreVerificationInFlight_.load() || coreUpdateInFlight_.exchange(true)) {
+        ShowError(CurrentLang() == ::BusterVPN::AppLang::En
+            ? "Disconnect VPN and wait for other updates to finish."
+            : "Отключите VPN и дождитесь завершения других обновлений.");
+        return;
+    }
     UpdateCoresButton().IsEnabled(false);
     UpdateStatusText().Text(::BusterVPN::Localization::Strings(CurrentLang()).updatingCoresStatus);
     const std::string coresDir = ResolveCoresDirectory();
     auto weak = get_weak();
     auto queue = DispatcherQueue();
     std::thread([weak, queue, coresDir]() {
-        const std::string envStr = ::BusterVPN::FfiBridge::UpdateCoresJson(coresDir);
+        std::string envStr;
+        try {
+            winrt::init_apartment();
+            // The UI's last poll may predate a connection initiated from busterctl.
+            ::BusterVPN::PipeClient client;
+            const auto response = client.GetStatus();
+            bool idle = false;
+            if (response.ok()) {
+                const auto state = RequireServiceResult(response);
+                idle = EqualsIgnoreCase(ToUtf8(state.GetNamedString(L"status")), "disconnected") &&
+                    !state.GetNamedBoolean(L"kill_switch", false);
+            } else {
+                idle = ServiceAbsentOrStopped();
+            }
+            if (idle) envStr = ::BusterVPN::FfiBridge::UpdateCoresJson(coresDir);
+        } catch (const winrt::hresult_error& e) {
+            LogUpdateError(ToUtf8(e.message()));
+        } catch (const std::exception& e) {
+            LogUpdateError(e.what());
+        } catch (...) {
+            LogUpdateError("Core update worker failed");
+        }
         queue.TryEnqueue([weak, envStr]() {
             if (auto self = weak.get()) {
+                self->coreUpdateInFlight_.store(false);
                 self->UpdateCoresButton().IsEnabled(true);
                 const bool en = (self->CurrentLang() == ::BusterVPN::AppLang::En);
+                if (envStr.empty()) {
+                    const std::string message = en ? "Could not confirm VPN is idle. Core update stopped."
+                        : "Не удалось подтвердить, что VPN отключён. Обновление ядер остановлено.";
+                    self->UpdateStatusText().Text(ToHString(message));
+                    self->ShowError(message);
+                    return;
+                }
                 JsonObject env;
                 if (JsonObject::TryParse(ToHString(envStr), env) &&
                     env.GetNamedBoolean(L"ok", false)) {
                     const auto data = env.GetNamedObject(L"data");
                     const std::wstring msg = en
-                        ? L"All 5 core binaries and routing databases verified and up to date."
+                        ? (data.GetNamedBoolean(L"all_valid", false)
+                            ? L"All 5 core binaries and routing databases verified and up to date."
+                            : L"Some core binaries or routing databases are missing or failed verification.")
                         : ::BusterVPN::Utf8ToWide(ToUtf8(data.GetNamedString(L"message", L"Ядра проверены и обновлены")));
                     self->UpdateStatusText().Text(winrt::hstring(msg));
                     self->ShowBannerToast(msg);
@@ -4809,7 +4857,7 @@ void MainWindow::OnUpdateCoresClicked(IInspectable const&, RoutedEventArgs const
                         self->RenderCoresStatus();
                     }
                 } else {
-                    const std::string err = env.HasKey(L"error")
+                    const std::string err = env && env.HasKey(L"error")
                         ? ToUtf8(env.GetNamedString(L"error", L"Core update failed"))
                         : envStr;
                     self->UpdateStatusText().Text(ToHString(err));
@@ -5032,8 +5080,8 @@ void MainWindow::OnCleanKillSwitchClicked(IInspectable const&, RoutedEventArgs c
     RunMaintenance("clean_killswitch_rules", true);
 }
 
-void MainWindow::PerformExplicitQuit() {
-    if (explicitQuitRequested_) {
+void MainWindow::PerformExplicitQuit(bool forUpdate) {
+    if (explicitQuitRequested_ || (!forUpdate && updateInstallInFlight_.load())) {
         return;
     }
     explicitQuitRequested_ = true;
@@ -5051,6 +5099,12 @@ void MainWindow::PerformExplicitQuit() {
         guard->StopActivationListener();
     }
     HideToTray();
+    if (forUpdate) {
+        backdropHelper_.Detach();
+        trayAndHotkey_.Shutdown();
+        Application::Current().Exit();
+        return;
+    }
 
     auto weak = get_weak();
     auto queue = DispatcherQueue();
@@ -5717,7 +5771,7 @@ void MainWindow::OnAddCustomRuleClicked(IInspectable const&, RoutedEventArgs con
 }
 
 void MainWindow::OnRoutingReconnectClicked(IInspectable const&, RoutedEventArgs const&) {
-    if (actionInFlight_.exchange(true)) {
+    if (coreUpdateInFlight_.load() || updateInstallInFlight_.load() || actionInFlight_.exchange(true)) {
         return;
     }
     std::string targetId = selectedProfileId_;
