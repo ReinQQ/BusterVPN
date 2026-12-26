@@ -10,13 +10,7 @@ use crate::error::WindowsError;
 use crate::job_object::SafeJobObject;
 use crate::log::{LogLine, LogStream};
 
-const RUNTIME_ASSETS: [&str; 5] = [
-    "sing-box.exe",
-    "xray.exe",
-    "wintun.dll",
-    "geosite-ru.srs",
-    "geoip-ru.srs",
-];
+use buster_core::{assets::ADBLOCK_SRS, services::CORE_COMPONENTS};
 
 const LEGACY_RUNTIME_FILES: [&str; 4] = [
     "hysteria.exe",
@@ -28,7 +22,7 @@ const LEGACY_RUNTIME_FILES: [&str; 4] = [
 const MAX_STDERR_LINES: usize = 50;
 
 /// Synchronizes core executables and routing databases into `runtime_dir`,
-/// checking `exe_dir/cores`, discovered root `cores/` folders, and `extra_search_dirs`,
+/// checking shared asset paths before caller-supplied fallbacks,
 /// while purging legacy files (never deleting `xray.exe`).
 pub fn sync_runtime_assets(
     runtime_dir: &Path,
@@ -36,41 +30,13 @@ pub fn sync_runtime_assets(
 ) -> Result<(), WindowsError> {
     std::fs::create_dir_all(runtime_dir)?;
 
-    let mut search_dirs = Vec::new();
-    let mut push_unique = |dir: PathBuf| {
-        if !search_dirs.iter().any(|existing: &PathBuf| existing == &dir) {
-            search_dirs.push(dir);
-        }
-    };
-
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            push_unique(exe_dir.join("cores"));
-            for ancestor in exe_dir.ancestors().take(4) {
-                let candidate = ancestor.join("cores");
-                if candidate.is_dir() {
-                    push_unique(candidate);
-                }
-            }
-        }
-    }
-
-    if let Ok(cwd) = std::env::current_dir() {
-        let candidate = cwd.join("cores");
-        if candidate.is_dir() {
-            push_unique(candidate);
-        }
-    }
-
-    for dir in extra_search_dirs {
-        push_unique(dir.clone());
-    }
-
+    let mut search_dirs = buster_core::assets::cores_search_dirs();
+    search_dirs.extend_from_slice(extra_search_dirs);
     sync_from_directories(runtime_dir, &search_dirs)
 }
 
 fn sync_from_directories(runtime_dir: &Path, search_dirs: &[PathBuf]) -> Result<(), WindowsError> {
-    for asset in RUNTIME_ASSETS {
+    for asset in CORE_COMPONENTS.iter().copied().chain([ADBLOCK_SRS]) {
         let dst = runtime_dir.join(asset);
         for cand in search_dirs {
             let src = cand.join(asset);
@@ -369,6 +335,24 @@ mod tests {
     }
 
     #[test]
+    fn optional_adblock_sync_handles_absence_and_same_size_updates() {
+        let base = std::env::temp_dir().join(format!("buster-ads-{}", std::process::id()));
+        let src = base.join("cores");
+        let dst = base.join("runtime");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let dirs = std::slice::from_ref(&src);
+        sync_from_directories(&dst,dirs).unwrap();
+        assert!(!dst.join(ADBLOCK_SRS).exists());
+        for payload in [b"old",b"new"] {
+            std::fs::write(src.join(ADBLOCK_SRS),payload).unwrap();
+            sync_from_directories(&dst,dirs).unwrap();
+            assert_eq!(std::fs::read(dst.join(ADBLOCK_SRS)).unwrap(),payload);
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn same_length_asset_changes_are_synced_and_failures_are_reported() {
         let base = std::env::temp_dir().join(format!("sync-hash-{}", std::process::id()));
         let src = base.join("cores");
@@ -396,7 +380,7 @@ mod tests {
         std::fs::create_dir_all(&src_dir).expect("create src_dir");
         std::fs::create_dir_all(&runtime_dir).expect("create runtime_dir");
 
-        for asset in RUNTIME_ASSETS {
+        for &asset in CORE_COMPONENTS {
             std::fs::write(src_dir.join(asset), format!("payload:{}", asset)).expect("write asset");
         }
         for legacy in LEGACY_RUNTIME_FILES {
@@ -405,7 +389,7 @@ mod tests {
 
         sync_runtime_assets(&runtime_dir, std::slice::from_ref(&src_dir)).expect("sync assets");
 
-        for asset in RUNTIME_ASSETS {
+        for &asset in CORE_COMPONENTS {
             let synced = runtime_dir.join(asset);
             assert!(synced.is_file(), "expected '{}' to be synced", asset);
         }

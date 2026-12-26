@@ -5,6 +5,40 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Independent opt-in. The legacy dns_profile was stored but never applied in v2.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DnsPreset {
+    #[default]
+    #[serde(alias = "default")]
+    Default,
+    #[serde(alias = "cloudflare")]
+    Cloudflare,
+    #[serde(alias = "quad9")]
+    Quad9,
+    #[serde(alias = "adguard")]
+    AdGuard,
+    #[serde(alias = "custom")]
+    Custom,
+}
+
+impl DnsPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::Cloudflare,
+        Self::Quad9,
+        Self::AdGuard,
+        Self::Custom,
+    ];
+}
+
+fn default_update_hours() -> u32 {
+    24
+}
+
+fn read_update_hours<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(u32::deserialize(d)?.clamp(1, 168))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_routing_mode")]
@@ -33,6 +67,20 @@ pub struct AppSettings {
 
     #[serde(default)]
     pub dns_profile: DnsProfile,
+
+    #[serde(default)]
+    pub dns_preset: DnsPreset,
+    #[serde(default)]
+    pub custom_dns_servers: Vec<String>,
+    #[serde(default)]
+    pub adblock_enabled: bool,
+    #[serde(default)]
+    pub auto_update_subscriptions: bool,
+    #[serde(
+        default = "default_update_hours",
+        deserialize_with = "read_update_hours"
+    )]
+    pub subscription_update_interval_hours: u32,
 
     #[serde(default)]
     pub kill_switch: bool,
@@ -99,6 +147,11 @@ impl Default for AppSettings {
             routing_rules: Vec::new(),
             split_tunneling: SplitTunnelingConfig::default(),
             dns_profile: DnsProfile::default(),
+            dns_preset: DnsPreset::Default,
+            custom_dns_servers: Vec::new(),
+            adblock_enabled: false,
+            auto_update_subscriptions: false,
+            subscription_update_interval_hours: default_update_hours(),
             kill_switch: false,
             start_with_windows: false,
             minimize_to_tray: true,
@@ -132,6 +185,15 @@ pub fn validate_network_mode_change(
         return Ok(());
     }
 
+    if current.adblock_enabled != next.adblock_enabled {
+        return Err("Disconnect VPN before changing AdBlock.".into());
+    }
+    if current.dns_preset != next.dns_preset
+        || current.custom_dns_servers != next.custom_dns_servers
+    {
+        return Err("Disconnect VPN before changing DNS servers.".into());
+    }
+
     let network_mode_changed = next.is_tun_enabled != current.is_tun_enabled
         || next.is_system_proxy_enabled != current.is_system_proxy_enabled
         || next.kill_switch != current.kill_switch
@@ -161,6 +223,37 @@ mod tests {
         assert_eq!(parsed.language, "en");
         assert!(!parsed.mlp_secret_unlocked);
         assert!(parsed.mlp_pony_companion_enabled);
+    }
+
+    #[test]
+    fn upgrade_keeps_features_off_and_clamps_refresh() {
+        let old: AppSettings =
+            serde_json::from_str(r#"{"dns_profile":"FamilyShield","unknown":true}"#).unwrap();
+        assert_eq!(old.dns_preset, DnsPreset::Default);
+        assert!(old.custom_dns_servers.is_empty());
+        assert!(!old.adblock_enabled && !old.auto_update_subscriptions);
+        assert_eq!(old.subscription_update_interval_hours, 24);
+        for (input, hours) in [(0, 1), (42, 42), (999, 168)] {
+            let settings:AppSettings=serde_json::from_value(serde_json::json!({"auto_update_subscriptions":true,"subscription_update_interval_hours":input})).unwrap();
+            assert_eq!(settings.subscription_update_interval_hours, hours);
+        }
+        for changed in [
+            AppSettings {
+                adblock_enabled: true,
+                ..old.clone()
+            },
+            AppSettings {
+                dns_preset: DnsPreset::Quad9,
+                ..old.clone()
+            },
+            AppSettings {
+                custom_dns_servers: vec!["1.2.3.4".into()],
+                ..old.clone()
+            },
+        ] {
+            assert!(validate_network_mode_change(&old, &changed, true).is_err());
+            assert!(validate_network_mode_change(&old, &changed, false).is_ok());
+        }
     }
 
     #[test]

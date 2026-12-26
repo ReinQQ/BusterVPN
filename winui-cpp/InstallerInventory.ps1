@@ -5,7 +5,7 @@ $root = (Get-Item -LiteralPath $Stage).FullName.TrimEnd('\')
 $required = @('BusterVPN.exe','buster-app.exe','buster-service.exe','buster-updater.exe',
     'busterctl.exe','buster_ffi.dll','resources.pri','Microsoft.ui.xaml.dll',
     'Microsoft.WindowsAppRuntime.dll','cores\sing-box.exe','cores\xray.exe',
-    'cores\wintun.dll','cores\geoip-ru.srs','cores\geosite-ru.srs')
+    'cores\wintun.dll','cores\geoip-ru.srs','cores\geosite-ru.srs','cores\geosite-category-ads-all.srs')
 foreach ($name in $required) {
     if ((Get-Item -LiteralPath (Join-Path $root $name)).Length -le 0) { throw "Empty package file $name" }
 }

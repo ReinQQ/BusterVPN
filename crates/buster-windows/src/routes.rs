@@ -286,26 +286,49 @@ impl Drop for MibTable {
     }
 }
 
-fn tun_interfaces() -> Result<Vec<(u32, String)>, WindowsError> {
+fn with_interfaces<T>(read: impl FnOnce(&[MIB_IF_ROW2]) -> T) -> Result<T, WindowsError> {
     let mut table = std::ptr::null_mut();
-    // SAFETY: GetIfTable2 returns NumEntries contiguous rows, kept alive by the table guard.
-    unsafe {
-        GetIfTable2(&mut table).ok()?;
-        let _owner = MibTable(table.cast());
-        let rows = std::slice::from_raw_parts(
+    // SAFETY: The out pointer is writable. On success the guard owns the allocation.
+    unsafe { GetIfTable2(&mut table) }.ok()?;
+    let _owner = MibTable(table.cast());
+    // SAFETY: The successful snapshot contains NumEntries contiguous rows. The
+    // slice cannot escape the callback and remains valid until _owner drops.
+    let rows = unsafe {
+        std::slice::from_raw_parts(
             std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
             (*table).NumEntries as usize,
-        );
-        Ok(rows
-            .iter()
+        )
+    };
+    Ok(read(rows))
+}
+
+fn tun_interfaces() -> Result<Vec<(u32, String)>, WindowsError> {
+    with_interfaces(|rows| {
+        rows.iter()
             .filter_map(|row| {
                 let len = row.Alias.iter().position(|&c| c == 0)?;
                 let alias = String::from_utf16_lossy(&row.Alias[..len]);
                 (alias == "BusterVPN_TUN" || alias == "BusterVPN")
                     .then_some((row.InterfaceIndex, alias))
             })
-            .collect())
-    }
+            .collect()
+    })
+}
+
+fn active_tun_octets(rows: &[MIB_IF_ROW2]) -> Option<(u64, u64)> {
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    rows.iter()
+        .find(|row| {
+            row.OperStatus == IfOperStatusUp
+                && row.Alias.iter().copied().take_while(|&c| c != 0)
+                    .eq("BusterVPN_TUN".encode_utf16())
+        })
+        .map(|row| (row.InOctets, row.OutOctets))
+}
+
+/// Snapshot of the active tunnel's receive and transmit octets, in that order.
+pub fn tun_octets() -> Option<(u64, u64)> {
+    with_interfaces(active_tun_octets).ok().flatten()
 }
 
 fn remove_routes(matches: impl Fn(&MIB_IPFORWARD_ROW2) -> bool) -> Result<(), WindowsError> {
@@ -459,6 +482,31 @@ fn cleanup_orphaned_pnp_adapters() -> Result<(), WindowsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_active_exact_tun_alias_supplies_octets() {
+        use windows::Win32::NetworkManagement::Ndis::{IfOperStatusDown, IfOperStatusUp};
+        let row = |name: &str, status| {
+            let mut row = MIB_IF_ROW2 {
+                OperStatus: status,
+                InOctets: 200,
+                OutOctets: 100,
+                ..Default::default()
+            };
+            for (dst, src) in row.Alias.iter_mut().zip(name.encode_utf16()) {
+                *dst = src;
+            }
+            row
+        };
+        assert_eq!(active_tun_octets(&[]), None);
+        assert_eq!(active_tun_octets(&[
+            row("BusterVPN_TUN", IfOperStatusDown),
+            row("BusterVPN_TUN2", IfOperStatusUp),
+            row("BusterVPN", IfOperStatusUp),
+        ]), None);
+        assert_eq!(active_tun_octets(&[row("BusterVPN_TUN", IfOperStatusUp)]), Some((200, 100)));
+        with_interfaces(|rows| assert!(!rows.is_empty())).unwrap();
+    }
 
     #[test]
     fn test_parse_default_gateway() {

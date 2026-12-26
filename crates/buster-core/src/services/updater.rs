@@ -10,7 +10,15 @@ use tracing::{info, warn};
 
 pub const PRIMARY_MANIFEST_URL: &str = "https://vpn.buster.gripe/updates/manifest.json";
 pub const FALLBACK_MANIFEST_URL: &str = "https://buster.gripe/updates/manifest.json";
-pub const CURRENT_VERSION: &str = "2.2";
+pub const CURRENT_VERSION: &str = "2.3";
+
+fn manifest_components(manifest: Option<&UpdateManifest>) -> impl Iterator<Item = &'static str> {
+    let optional = manifest
+        .filter(|m| parse_version_tuple(&m.version) >= parse_version_tuple(CURRENT_VERSION))
+        .filter(|m| m.cores.contains_key(crate::assets::ADBLOCK_SRS))
+        .map(|_| crate::assets::ADBLOCK_SRS);
+    CORE_COMPONENTS.iter().copied().chain(optional)
+}
 
 pub const CORE_COMPONENTS: &[&str] = &[
     "sing-box.exe",
@@ -20,14 +28,18 @@ pub const CORE_COMPONENTS: &[&str] = &[
     "geoip-ru.srs",
 ];
 
-pub const DEFAULT_GEOIP_SHA256: &str =
-    "ce90dc02a81528109c99d769e1f8fe3071ded6b02a574f31e62d8f4eee312563";
-pub const DEFAULT_GEOSITE_SHA256: &str =
-    "9ee94acb06e2f795831fb1589c0dc7af9242b0fb8d9196afd981b915b1097ed3";
 pub const DEFAULT_GEOIP_RU_SRS_SHA256: &str =
     "e24dc7cc17aee4d935a2c9636bdc039845cbfc5d90022e6d51345dc81dcb8697";
 pub const DEFAULT_GEOSITE_RU_SRS_SHA256: &str =
     "1e8a975a299059cbb79d0dd61af60b6e2fd5ff59223457a6b66797adcf49da3e";
+
+fn bundled_hash(name: &str) -> Option<String> {
+    match name {
+        "geoip-ru.srs" => Some(DEFAULT_GEOIP_RU_SRS_SHA256.to_owned()),
+        "geosite-ru.srs" => Some(DEFAULT_GEOSITE_RU_SRS_SHA256.to_owned()),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreManifestItem {
@@ -100,7 +112,7 @@ impl UpdaterService {
             .no_deflate()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
-            .user_agent("BusterVPN-Updater/2.2");
+            .user_agent("BusterVPN-Updater/2.3");
 
         if no_proxy {
             builder = builder.no_proxy();
@@ -284,7 +296,7 @@ impl UpdaterService {
         let mut items = Vec::new();
         let mut all_valid = true;
 
-        for &name in CORE_COMPONENTS {
+        for name in manifest_components(manifest.as_ref()) {
             let runtime_path = runtime_dir.map(|r| r.join(name));
             let cores_path = cores_dir.join(name);
 
@@ -309,16 +321,10 @@ impl UpdaterService {
                 None
             };
 
-            let bundled_default_hash = match name {
-                "geoip-ru.srs" => Some(DEFAULT_GEOIP_RU_SRS_SHA256.to_lowercase()),
-                "geosite-ru.srs" => Some(DEFAULT_GEOSITE_RU_SRS_SHA256.to_lowercase()),
-                "geoip.dat" => Some(DEFAULT_GEOIP_SHA256.to_lowercase()),
-                "geosite.dat" => Some(DEFAULT_GEOSITE_SHA256.to_lowercase()),
-                _ => None,
-            };
+            let bundled_default_hash = bundled_hash(name);
 
             // Only enforce remote manifest hashes when the remote manifest is for the current or newer version;
-            // an older published manifest (e.g. 1.6.1 vs local 2.2) must never flag newer bundled SRS files as outdated.
+            // an older published manifest (e.g. 1.6.1 vs local 2.3) must never flag newer bundled SRS files as outdated.
             let expected_hash = if manifest_is_current_or_newer {
                 manifest
                     .as_ref()
@@ -384,46 +390,16 @@ impl UpdaterService {
                 .with_context(|| format!("Create {}", r_dir.display()))?;
         }
 
-        let candidate_dirs = [
-            cores_dir.to_path_buf(),
-            PathBuf::from(r"C:\Program Files\BusterVPN\cores"),
-            PathBuf::from(r"C:\BUSTERVPN\antivpnv2\cores"),
-            PathBuf::from(r"C:\BUSTERVPN\cores"),
-            PathBuf::from(r"C:\BUSTERVPN"),
-        ];
-
-        for &name in CORE_COMPONENTS {
-            let (target_url, expected_hash) = if manifest_is_current_or_newer {
-                if let Some(item) = manifest.as_ref().and_then(|m| m.cores.get(name)) {
-                    (item.url.clone(), Some(item.sha256.to_lowercase()))
-                } else {
-                    let default_hash = match name {
-                        "geoip-ru.srs" => Some(DEFAULT_GEOIP_RU_SRS_SHA256.to_lowercase()),
-                        "geosite-ru.srs" => Some(DEFAULT_GEOSITE_RU_SRS_SHA256.to_lowercase()),
-                        "geoip.dat" => Some(DEFAULT_GEOIP_SHA256.to_lowercase()),
-                        "geosite.dat" => Some(DEFAULT_GEOSITE_SHA256.to_lowercase()),
-                        _ => None,
-                    };
-                    (
-                        format!("https://vpn.buster.gripe/updates/cores/{}", name),
-                        default_hash,
-                    )
-                }
-            } else {
-                let default_hash = match name {
-                    "geoip-ru.srs" => Some(DEFAULT_GEOIP_RU_SRS_SHA256.to_lowercase()),
-                    "geosite-ru.srs" => Some(DEFAULT_GEOSITE_RU_SRS_SHA256.to_lowercase()),
-                    "geoip.dat" => Some(DEFAULT_GEOIP_SHA256.to_lowercase()),
-                    "geosite.dat" => Some(DEFAULT_GEOSITE_SHA256.to_lowercase()),
-                    _ => None,
-                };
-                let url = manifest
-                    .as_ref()
-                    .and_then(|m| m.cores.get(name))
-                    .map(|c| c.url.clone())
-                    .unwrap_or_else(|| format!("https://vpn.buster.gripe/updates/cores/{}", name));
-                (url, default_hash)
-            };
+        let candidate_dirs = crate::assets::cores_search_dirs();
+        for name in manifest_components(manifest.as_ref()) {
+            let item = manifest.as_ref().and_then(|m| m.cores.get(name));
+            let target_url = item
+                .map(|c| c.url.clone())
+                .unwrap_or_else(|| format!("https://vpn.buster.gripe/updates/cores/{name}"));
+            let expected_hash = item
+                .filter(|_| manifest_is_current_or_newer)
+                .map(|c| c.sha256.to_lowercase())
+                .or_else(|| bundled_hash(name));
 
             let dest_cores = cores_dir.join(name);
             let dest_runtime = runtime_dir.map(|r| r.join(name));
@@ -437,7 +413,7 @@ impl UpdaterService {
             // The installed copy wins when offline and there is no manifest hash.
             let local = std::iter::once(dest_cores.clone())
                 .chain(dest_runtime.iter().cloned())
-                .chain(candidate_dirs.iter().skip(1).map(|dir| dir.join(name)))
+                .chain(candidate_dirs.iter().map(|dir| dir.join(name)))
                 .find(|path| valid(path));
             if let Some(source) = local {
                 Self::sync_asset(&source, &dest_cores)?;
@@ -485,7 +461,9 @@ impl UpdaterService {
             if let Some(r_dir) = runtime_dir {
                 let _ = std::fs::remove_file(r_dir.join(legacy));
             }
-            let progdata = PathBuf::from(r"C:\ProgramData\BusterVPN\runtime").join(legacy);
+            let progdata = crate::assets::service_data_dir()
+                .join("runtime")
+                .join(legacy);
             let _ = std::fs::remove_file(progdata);
         }
 
@@ -871,6 +849,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adblock_is_only_in_current_manifests_that_list_it() {
+        use crate::assets::ADBLOCK_SRS;
+        let mut manifest: UpdateManifest =
+            serde_json::from_value(serde_json::json!({"version":CURRENT_VERSION})).unwrap();
+        assert_eq!(manifest_components(None).count(), 5);
+        assert_eq!(manifest_components(Some(&manifest)).count(), 5);
+        manifest.cores.insert(
+            ADBLOCK_SRS.into(),
+            CoreManifestItem {
+                url: "https://example.org/ads".into(),
+                sha256: "a".repeat(64),
+            },
+        );
+        assert_eq!(
+            manifest_components(Some(&manifest)).last(),
+            Some(ADBLOCK_SRS)
+        );
+        manifest.version = "1.0".into();
+        assert_eq!(manifest_components(Some(&manifest)).count(), 5);
+    }
+
+    #[test]
     fn test_core_components_list() {
         assert_eq!(CORE_COMPONENTS.len(), 5);
         assert!(CORE_COMPONENTS.contains(&"sing-box.exe"));
@@ -881,15 +881,59 @@ mod tests {
     }
 
     #[test]
-    fn test_default_dat_hashes() {
+    fn manifest_pins_native_update_job_and_required_assets() -> Result<()> {
+        use crate::services::native_update::{self, Job, REQUIRED};
+        let manifest = serde_json::from_value(serde_json::json!({
+            "version": "9.0.0", "downloadUrl": "https://example.org/client.zip",
+            "sha256": "a".repeat(64)
+        }))?;
+        let pin = ClientUpdateStatus::from_manifest(manifest)?;
+        assert!(pin.update_available);
         assert_eq!(
-            DEFAULT_GEOIP_SHA256,
-            "ce90dc02a81528109c99d769e1f8fe3071ded6b02a574f31e62d8f4eee312563"
+            pin.download_url.as_deref(),
+            Some("https://example.org/client.zip")
         );
-        assert_eq!(
-            DEFAULT_GEOSITE_SHA256,
-            "9ee94acb06e2f795831fb1589c0dc7af9242b0fb8d9196afd981b915b1097ed3"
-        );
+        assert_eq!(pin.sha256, Some("a".repeat(64)));
+        let local = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let staging = native_update::work_dir(&local).join("staging");
+        let install = local.join("installed");
+        std::fs::create_dir_all(&install)?;
+        std::fs::create_dir_all(staging.join("cores"))?;
+        std::fs::write(install.join("BusterVPN.exe"), b"old")?;
+        for file in REQUIRED {
+            std::fs::write(staging.join(file), b"client")?;
+        }
+        for file in CORE_COMPONENTS {
+            std::fs::write(staging.join("cores").join(file), b"core")?;
+        }
+        let hashes = native_update::inventory(&staging)?;
+        for required in [
+            "buster-updater.exe",
+            "buster-app.exe",
+            "cores/geosite-ru.srs",
+            "cores/geoip-ru.srs",
+        ] {
+            assert!(hashes.contains_key(Path::new(required)));
+        }
+        let job = Job {
+            parent_pid: std::process::id(),
+            source_version: pin.current_version,
+            target_version: pin.latest_version,
+            staging_dir: staging,
+            install_dir: install,
+            launch_exe_name: "BusterVPN.exe".into(),
+            service_name: "BusterVPNService".into(),
+            restart_service_if_running: true,
+            log_path: native_update::logs(&local).join("updater.log"),
+            result_path: native_update::logs(&local).join("last_update_result.json"),
+            hashes,
+        };
+        let mut decoded: Job = serde_json::from_slice(&serde_json::to_vec(&job)?)?;
+        decoded.validate(&local)?;
+        decoded.launch_exe_name = "update.bat".into();
+        assert!(decoded.validate(&local).is_err());
+        std::fs::remove_dir_all(local)?;
+        Ok(())
     }
 
     #[test]
@@ -903,8 +947,8 @@ mod tests {
 
     #[test]
     fn test_current_version() {
-        assert_eq!(CURRENT_VERSION, "2.2");
-        assert_eq!(parse_version_tuple(CURRENT_VERSION), Some((2, 2, 0)));
+        assert_eq!(CURRENT_VERSION, "2.3");
+        assert_eq!(parse_version_tuple(CURRENT_VERSION), Some((2, 3, 0)));
     }
 
     #[test]
@@ -919,8 +963,11 @@ mod tests {
         );
         assert!(parse_version_tuple("2.2") > parse_version_tuple("2.1"));
         assert_eq!(parse_version_tuple("2.2"), parse_version_tuple("2.2.0"));
-        assert!(parse_version_tuple("2.2.1") > parse_version_tuple(CURRENT_VERSION));
-        assert!(parse_version_tuple("2.3") > parse_version_tuple(CURRENT_VERSION));
+        assert!(parse_version_tuple("2.2.1") > parse_version_tuple("2.2"));
+        assert!(parse_version_tuple("2.3") > parse_version_tuple("2.2"));
+        assert_eq!(parse_version_tuple("2.3"), parse_version_tuple("2.3.0"));
+        assert!(parse_version_tuple("2.3.1") > parse_version_tuple(CURRENT_VERSION));
+        assert!(parse_version_tuple("2.4") > parse_version_tuple(CURRENT_VERSION));
         assert!(parse_version_tuple("2.0.0") > parse_version_tuple("1.6.1"));
     }
 
@@ -999,14 +1046,14 @@ mod tests {
             }
         });
         let mut manifest = UpdateManifest {
-            version: "2.2.1".into(),
+            version: "2.3.1".into(),
             download_url: Some(format!("http://{addr}/pinned.zip")),
             sha256: Some(format!("{:x}", Sha256::digest(b"ZIPDATA"))),
             release_notes: None,
             cores: HashMap::new(),
         };
         let pin = ClientUpdateStatus::from_manifest(manifest.clone())?;
-        manifest.version = "2.3".into();
+        manifest.version = "2.4".into();
         manifest.download_url = None;
         assert_ne!(pin.latest_version, manifest.version);
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -1018,7 +1065,7 @@ mod tests {
             ..Default::default()
         };
         let info = svc.download_client_update_to_dir(&dir, &pin).await?;
-        assert_eq!(info.version, "2.2.1");
+        assert_eq!(info.version, "2.3.1");
         assert_eq!(std::fs::read(&zip)?, b"ZIPDATA");
         let error = svc
             .download_client_update_to_dir(&dir, &pin)

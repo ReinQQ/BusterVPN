@@ -1,0 +1,186 @@
+[
+  {
+    "adapter": [
+      "1.1.1.1",
+      "8.8.8.8"
+    ],
+    "dns": {
+      "final": "remote",
+      "rules": [
+        {
+          "domain": [
+            "ipwho.is",
+            "api.ipify.org",
+            "api4.ipify.org",
+            "ip-api.com",
+            "ifconfig.me",
+            "icanhazip.com",
+            "ipinfo.io",
+            "stun.l.google.com",
+            "stun.cloudflare.com"
+          ],
+          "server": "remote"
+        },
+        {
+          "domain": [
+            "edge.example.org"
+          ],
+          "server": "local"
+        },
+        {
+          "domain": [
+            "vpn.buster.gripe",
+            "buster.gripe"
+          ],
+          "server": "local"
+        }
+      ],
+      "servers": [
+        {
+          "detour": "proxy",
+          "server": "1.1.1.1",
+          "tag": "remote",
+          "type": "udp"
+        },
+        {
+          "server": "77.88.8.8",
+          "tag": "local",
+          "type": "udp"
+        }
+      ],
+      "strategy": "prefer_ipv4"
+    }
+  },
+  {
+    "adapter": [
+      "1.1.1.1",
+      "8.8.8.8"
+    ],
+    "dns": {
+      "final": "remote",
+      "rules": [
+        {
+          "domain": [
+            "ipwho.is",
+            "api.ipify.org",
+            "api4.ipify.org",
+            "ip-api.com",
+            "ifconfig.me",
+            "icanhazip.com",
+            "ipinfo.io",
+            "stun.l.google.com",
+            "stun.cloudflare.com"
+          ],
+          "server": "remote"
+        },
+        {
+          "domain": [
+            "edge.example.org"
+          ],
+          "server": "local"
+        },
+        {
+          "domain": [
+            "vpn.buster.gripe",
+            "buster.gripe"
+          ],
+          "server": "local"
+        },
+        {
+          "rule_set": [
+            "geosite-ru"
+          ],
+          "server": "local"
+        }
+      ],
+      "servers": [
+        {
+          "detour": "proxy",
+          "server": "1.1.1.1",
+          "tag": "remote",
+          "type": "udp"
+        },
+        {
+          "server": "77.88.8.8",
+          "tag": "local",
+          "type": "udp"
+        }
+      ],
+      "strategy": "prefer_ipv4"
+    }
+  },
+  {
+    "adapter": [
+      "1.1.1.1",
+      "8.8.8.8"
+    ],
+    "dns": {
+      "final": "local",
+      "rules": [
+        {
+          "domain": [
+            "ipwho.is",
+            "api.ipify.org",
+            "api4.ipify.org",
+            "ip-api.com",
+            "ifconfig.me",
+            "icanhazip.com",
+            "ipinfo.io",
+            "stun.l.google.com",
+            "stun.cloudflare.com"
+          ],
+          "server": "remote"
+        },
+        {
+          "process_path_regex": [
+            "(?i)(?:^|[\\\\/])Discord\\.exe$",
+            "(?i)(?:^|[\\\\/])Telegram\\.exe$",
+            "(?i)(?:^|[\\\\/])chrome\\.exe$"
+          ],
+          "server": "remote"
+        },
+        {
+          "process_name": [
+            "Discord.exe",
+            "discord.exe",
+            "DISCORD.EXE",
+            "Telegram.exe",
+            "telegram.exe",
+            "TELEGRAM.EXE",
+            "chrome.exe",
+            "Chrome.exe",
+            "CHROME.EXE"
+          ],
+          "server": "remote"
+        },
+        {
+          "domain": [
+            "edge.example.org"
+          ],
+          "server": "local"
+        },
+        {
+          "domain": [
+            "vpn.buster.gripe",
+            "buster.gripe"
+          ],
+          "server": "local"
+        }
+      ],
+      "servers": [
+        {
+          "detour": "proxy",
+          "server": "1.1.1.1",
+          "tag": "remote",
+          "type": "udp"
+        },
+        {
+          "server": "77.88.8.8",
+          "tag": "local",
+          "type": "udp"
+        }
+      ],
+      "strategy": "prefer_ipv4"
+    }
+  }
+]

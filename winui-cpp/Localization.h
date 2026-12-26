@@ -6,6 +6,9 @@
 
 namespace BusterVPN {
 
+inline constexpr wchar_t AppVersion[] = L"2.3";
+inline constexpr wchar_t AppVersionBadge[] = L"v2.3";
+
 enum class AppLang {
     Ru = 0,
     En = 1,
@@ -60,6 +63,30 @@ struct UiStrings {
     // Servers tab & rows
     const wchar_t* pingAllBtn;
     const wchar_t* refreshAllSubsBtn;
+    const wchar_t* autoSubs;
+    const wchar_t* interval;
+    const wchar_t* hours;
+    const wchar_t* remaining;
+    const wchar_t* expires;
+    const wchar_t* expired;
+    const wchar_t* updatedSubs;
+    const wchar_t* failedSubs;
+    const wchar_t* adBlock;
+    const wchar_t* missingAds;
+    const wchar_t* dnsDefault;
+    const wchar_t* dnsCustom;
+    const wchar_t* dnsHelp;
+    const wchar_t* applyDns;
+    const wchar_t* tunOnly;
+    const wchar_t* speed;
+    const wchar_t* session;
+    const wchar_t* exportZip;
+    const wchar_t* savedZip;
+    const wchar_t* quarantine;
+    const wchar_t* coreBusy;
+    const wchar_t* waitOperation;
+    const wchar_t* workerError;
+
     const wchar_t* activeSubsHeader;
     const wchar_t* emptyServersTitle;
     const wchar_t* emptyServersSubtitle;

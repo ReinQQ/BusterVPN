@@ -230,6 +230,7 @@
     <ItemGroup>
       <_BusterRust Include="$(ProjectDir)..\target\release\buster_ffi.dll;$(ProjectDir)..\target\release\buster-service.exe;$(ProjectDir)..\target\release\busterctl.exe;$(ProjectDir)..\target\release\buster-updater.exe" />
       <_BusterCore Include="$(ProjectDir)..\cores\sing-box.exe;$(ProjectDir)..\cores\xray.exe;$(ProjectDir)..\cores\wintun.dll;$(ProjectDir)..\cores\geosite-ru.srs;$(ProjectDir)..\cores\geoip-ru.srs" />
+      <_BusterCore Include="$(ProjectDir)..\cores\geosite-category-ads-all.srs" Condition="Exists('$(ProjectDir)..\cores\geosite-category-ads-all.srs')" />
       <_BusterRequired Include="@(_BusterRust);@(_BusterCore);$(OutDir)BusterVPN.exe;$(OutDir)Microsoft.ui.xaml.dll;$(OutDir)Microsoft.WindowsAppRuntime.dll;$(OutDir)Microsoft.UI.Windowing.dll" />
     </ItemGroup>
     <Error Condition="!Exists('%(_BusterRequired.Identity)')" Text="Missing required runtime file %(_BusterRequired.Identity)" />

@@ -12,7 +12,11 @@
 #include "MainWindow.g.cpp"
 #endif
 
+#include <winrt/Windows.System.Threading.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <commdlg.h>
+#include <array>
+#include <cmath>
 #include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -299,17 +303,26 @@ std::string ReadClipboardUtf8() {
     return out;
 }
 
-std::string FormatBytesCompact(int64_t bytes) {
-    if (bytes <= 0) return "0 MB";
-    const double gb = static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
-    char buf[48]{};
-    if (gb >= 1.0) {
-        std::snprintf(buf, sizeof(buf), "%.1f GB", gb);
-    } else {
-        const double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
-        std::snprintf(buf, sizeof(buf), "%.0f MB", mb);
+constexpr std::array<const char*, 5> DnsNames{ "Default", "Cloudflare", "Quad9", "AdGuard", "Custom" };
+
+double Counter(JsonObject const& obj, const wchar_t* name, double fallback = 0) {
+    if (!obj.HasKey(name) || obj.Lookup(name).ValueType() != JsonValueType::Number) return fallback;
+    const auto value = obj.GetNamedNumber(name);
+    return std::isfinite(value) && value >= 0 ? value : fallback;
+}
+
+std::wstring FormatTraffic(double bytes, bool en, bool speed = false) {
+    const wchar_t* units[] = { L"B", L"KB", L"MB", L"GB", L"TB", L"PB", L"EB" };
+    const wchar_t* ru[] = { L"Б", L"КБ", L"МБ", L"ГБ", L"ТБ", L"ПБ", L"ЭБ" };
+    size_t i = 0;
+    while (bytes >= 1024 && i < 6) {
+        bytes /= 1024;
+        ++i;
     }
-    return std::string(buf);
+    wchar_t text[64]{};
+    swprintf_s(text, L"%.*f %ls%ls", i && bytes < 100 ? 1 : 0, bytes,
+        en ? units[i] : ru[i], speed ? (en ? L"/s" : L"/с") : L"");
+    return text;
 }
 
 std::string FormatProcMemText(const ::BusterVPN::ProcessMemoryInfo& info, bool compact) {
@@ -424,7 +437,7 @@ std::string SafeJsonString(JsonObject const& obj, const wchar_t* key, const std:
     return fallback;
 }
 
-std::vector<std::string> JsonStringArrayToVector(JsonObject const& obj, const wchar_t* key) {
+std::vector<std::string> ReadExecutableList(JsonObject const& obj, const wchar_t* key) {
     std::vector<std::string> out;
     if (obj.HasKey(key) && obj.Lookup(key).ValueType() == JsonValueType::Array) {
         const auto arr = obj.GetNamedArray(key);
@@ -558,6 +571,15 @@ JsonObject RequireServiceResult(const ::BusterVPN::PipeResult& response) {
     return env.GetNamedObject(L"result");
 }
 
+bool CoreServiceIdle() {
+    ::BusterVPN::PipeClient client;
+    const auto response = client.GetStatus();
+    if (!response.ok()) return ServiceAbsentOrStopped();
+    const auto state = RequireServiceResult(response);
+    return EqualsIgnoreCase(ToUtf8(state.GetNamedString(L"status")), "disconnected") &&
+           !state.GetNamedBoolean(L"kill_switch", false);
+}
+
 void DisconnectBeforeUpdate(bool active, bool en) {
     try {
         ::BusterVPN::PipeClient client;
@@ -634,7 +656,7 @@ MainWindow::MainWindow() {
 
         InitializeTypographyAndAssets();
         AttachCompositionMotion();
-        LoadProfilesAndSettings();
+        InitializeFeatureControls();
 
         auto queue = DispatcherQueue();
         ponyCompanion_.Attach(PonyOverlayCanvas(), queue);
@@ -646,7 +668,7 @@ MainWindow::MainWindow() {
             if (auto self = weak.get()) {
                 self->easterEggResetTimer_.Stop();
                 self->easterEggClicks_ = 0;
-                self->VersionBadgeText().Text(L"v2.2");
+                self->VersionBadgeText().Text(::BusterVPN::AppVersionBadge);
                 self->VersionBadgeBorder().BorderBrush(ThemeBrush(L"BusterSubtleBorderBrush"));
                 self->VersionBadgeText().Foreground(ThemeBrush(L"BusterTextSecondaryBrush"));
             }
@@ -720,7 +742,9 @@ MainWindow::MainWindow() {
                     try {
                         std::error_code ec;
                         const auto work = LocalUpdateData() / L"Temp" / L"BusterVPN_Update";
-                        std::filesystem::remove(work / L"buster-updater-runner.exe", ec);
+                        if (!GetEnvironmentVariableW(L"BUSTERVPN_DATA_DIR", nullptr, 0)) {
+                            std::filesystem::remove(work / L"buster-updater-runner.exe", ec);
+                        }
                     } catch (...) {
                         LogUpdateError("Deferred runner cleanup failed");
                     }
@@ -960,6 +984,8 @@ MainWindow::MainWindow() {
         statusTimer_.Start();
 
         Closed([this](auto const&, auto const&) {
+            explicitQuitRequested_ = true;
+            if (subscriptionTimer_) subscriptionTimer_.Stop();
             if (statusTimer_) statusTimer_.Stop();
             if (easterEggResetTimer_) easterEggResetTimer_.Stop();
             if (toastHideTimer_) toastHideTimer_.Stop();
@@ -972,7 +998,7 @@ MainWindow::MainWindow() {
             ::BusterVPN::MotionHelper::ClearTracking();
             ::BusterVPN::AppIconHelper::ClearCache();
             FlagBitmapCache().clear();
-            ponyCompanion_.Stop();
+            ponyCompanion_.Detach();
             backdropHelper_.Detach();
             if (auto* guard = App::GetSingleInstanceGuard()) {
                 guard->StopActivationListener();
@@ -981,12 +1007,10 @@ MainWindow::MainWindow() {
             ::BusterVPN::WindowPositioner::RemoveMinSizeSubclass(hwnd_);
         });
 
-        ReadUpdateResult();
+        LoadProfilesAndSettings();
+        LoadCapabilities();
         PollServiceStatus();
-        RunFuzzySearch("");
         LoadSubscriptionsAsync();
-        RefreshServiceAndCoresAsync();
-        RefreshExternalIpAsync();
         SearchBox().Focus(FocusState::Programmatic);
         ::BusterVPN::StartupLog::Info("MainWindow::ctor complete");
     } catch (winrt::hresult_error const& ex) {
@@ -999,6 +1023,7 @@ MainWindow::MainWindow() {
 }
 
 MainWindow::~MainWindow() {
+    if (subscriptionTimer_) subscriptionTimer_.Stop();
     if (statusTimer_) statusTimer_.Stop();
     if (easterEggResetTimer_) easterEggResetTimer_.Stop();
     if (toastHideTimer_) toastHideTimer_.Stop();
@@ -1010,7 +1035,7 @@ MainWindow::~MainWindow() {
     ::BusterVPN::MotionHelper::ClearTracking();
     ::BusterVPN::AppIconHelper::ClearCache();
     FlagBitmapCache().clear();
-    ponyCompanion_.Stop();
+    ponyCompanion_.Detach();
     backdropHelper_.Detach();
     if (auto* guard = App::GetSingleInstanceGuard()) {
         guard->StopActivationListener();
@@ -1260,6 +1285,8 @@ void MainWindow::UpdateTitleBarChrome() {
 }
 
 void MainWindow::SyncAllToggleSwitches(const ::BusterVPN::ThemeDefinition& theme) {
+    ::BusterVPN::ThemeManager::SyncToggleSwitchVisuals(AdBlockToggle(), theme);
+    ::BusterVPN::ThemeManager::SyncToggleSwitchVisuals(AutoSubsToggle(), theme);
     ::BusterVPN::ThemeManager::SyncToggleSwitchVisuals(TunToggle(), theme);
     ::BusterVPN::ThemeManager::SyncToggleSwitchVisuals(ProxyToggle(), theme);
     ::BusterVPN::ThemeManager::SyncToggleSwitchVisuals(KillSwitchToggle(), theme);
@@ -1322,6 +1349,7 @@ void MainWindow::ApplyLanguage(const std::string& langCode) {
     ServersAddButton().Content(box_value(s.addServerOrSubBtn));
     PingAllButton().Content(box_value(s.pingAllBtn));
     RefreshAllSubsButton().Content(box_value(s.refreshAllSubsBtn));
+    LocalizeFeatures();
     ActiveSubsHeader().Text(s.activeSubsHeader);
     EmptyServersTitle().Text(s.emptyServersTitle);
     EmptyServersSubtitle().Text(s.emptyServersSubtitle);
@@ -1739,6 +1767,8 @@ void MainWindow::ApplyActiveTheme() {
     SyncAllSlidingPills(true);
     SyncPonyOverlayState();
 
+    subscriptionsDirty_ = true;
+    if (activeTab_ == ActiveTab::Servers) RenderSubscriptions();
     if (theme.isLight != lastThemeWasLight_) {
         lastThemeWasLight_ = theme.isLight;
         routingViewDirty_ = true;
@@ -1767,9 +1797,10 @@ void MainWindow::UpdateSessionTimerDisplay() {
             std::chrono::steady_clock::now() - *connectedSince_
         ).count()
     );
-    const long long h = secs / 3600;
-    const long long m = (secs % 3600) / 60;
-    const long long s = secs % 60;
+    const long long total = secs + static_cast<long long>(traffic_.seconds);
+    const long long h = total / 3600;
+    const long long m = (total % 3600) / 60;
+    const long long s = total % 60;
     char buf[32]{};
     std::snprintf(buf, sizeof(buf), "%02lld:%02lld:%02lld", h, m, s);
     SessionTimerText().Text(ToHString(buf));
@@ -2010,7 +2041,7 @@ void MainWindow::OnBrandLogoClicked(IInspectable const&, PointerRoutedEventArgs 
         if (easterEggResetTimer_) {
             easterEggResetTimer_.Stop();
         }
-        VersionBadgeText().Text(L"v2.2");
+        VersionBadgeText().Text(::BusterVPN::AppVersionBadge);
         VersionBadgeBorder().BorderBrush(ThemeBrush(L"BusterSubtleBorderBrush"));
         VersionBadgeText().Foreground(ThemeBrush(L"BusterTextSecondaryBrush"));
         ::BusterVPN::MotionHelper::PlayCounterPillPop(VersionBadgeBorder());
@@ -2107,35 +2138,33 @@ void MainWindow::OnSubmitImportLinkClicked(IInspectable const&, RoutedEventArgs 
     ImportModalStatusText().Text(::BusterVPN::Localization::Strings(CurrentLang()).importingProfilesMsg);
     ImportModalStatusText().Visibility(Visibility::Visible);
 
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, payload]() {
+    RunWorker([payload]() {
         const std::string envStr = ::BusterVPN::FfiBridge::ImportShareLinkJson(payload);
-        queue.TryEnqueue([weak, envStr]() {
-            if (auto self = weak.get()) {
-                self->importInFlight_.store(false);
-                self->ImportLinkSubmitButton().IsEnabled(true);
-                JsonObject env;
-                if (JsonObject::TryParse(ToHString(envStr), env) &&
-                    env.GetNamedBoolean(L"ok", false)) {
-                    const auto data = env.GetNamedObject(L"data");
-                    const uint32_t imported = static_cast<uint32_t>(data.GetNamedNumber(L"imported", 1));
-                    self->ImportLinksInput().Text(L"");
-                    ::BusterVPN::MotionHelper::HideModalAnimated(self->ImportModalOverlay(), self->ImportModalCard());
-                    self->LoadProfilesAndSettings();
-                    self->RunFuzzySearch(ToUtf8(self->SearchBox().Text()));
-                    self->ShowBannerToast(::BusterVPN::Localization::FormatCountToast(self->CurrentLang(), "imported", imported));
-                } else {
-                    const std::string err = env.HasKey(L"error")
-                        ? ToUtf8(env.GetNamedString(L"error", L"Import failed"))
-                        : envStr;
-                    self->ImportModalStatusText().Foreground(ThemeBrush(L"BusterRoseBrush"));
-                    self->ImportModalStatusText().Text(ToHString(err));
-                    self->ImportModalStatusText().Visibility(Visibility::Visible);
-                }
+        return [envStr](MainWindow* self) {
+            self->ImportLinkSubmitButton().IsEnabled(true);
+            JsonObject env;
+            if (JsonObject::TryParse(ToHString(envStr), env) &&
+                env.GetNamedBoolean(L"ok", false)) {
+                const auto data = env.GetNamedObject(L"data");
+                const uint32_t imported = static_cast<uint32_t>(data.GetNamedNumber(L"imported", 1));
+                self->ImportLinksInput().Text(L"");
+                ::BusterVPN::MotionHelper::HideModalAnimated(self->ImportModalOverlay(), self->ImportModalCard());
+                self->LoadProfilesAndSettings();
+                self->ShowBannerToast(::BusterVPN::Localization::FormatCountToast(self->CurrentLang(), "imported", imported));
+            } else {
+                const std::string err = env.HasKey(L"error")
+                    ? ToUtf8(env.GetNamedString(L"error", L"Import failed"))
+                    : envStr;
+                self->ImportModalStatusText().Foreground(ThemeBrush(L"BusterRoseBrush"));
+                self->ImportModalStatusText().Text(ToHString(err));
+                self->ImportModalStatusText().Visibility(Visibility::Visible);
             }
-        });
-    }).detach();
+        };
+    }, &MainWindow::importInFlight_, [](MainWindow* self) {
+        self->ImportLinkSubmitButton().IsEnabled(true);
+        self->ImportSubSubmitButton().IsEnabled(true);
+        self->ImportModalStatusText().Text(::BusterVPN::Localization::Strings(self->CurrentLang()).workerError);
+    });
 }
 
 void MainWindow::OnSubmitImportSubClicked(IInspectable const&, RoutedEventArgs const&) {
@@ -2149,37 +2178,35 @@ void MainWindow::OnSubmitImportSubClicked(IInspectable const&, RoutedEventArgs c
     ImportModalStatusText().Text(::BusterVPN::Localization::Strings(CurrentLang()).loadingSubMsg);
     ImportModalStatusText().Visibility(Visibility::Visible);
 
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, url, name]() {
+    RunWorker([url, name]() {
         const std::string envStr = ::BusterVPN::FfiBridge::AddSubscriptionJson(url, name);
-        queue.TryEnqueue([weak, envStr]() {
-            if (auto self = weak.get()) {
-                self->importInFlight_.store(false);
-                self->ImportSubSubmitButton().IsEnabled(true);
-                JsonObject env;
-                if (JsonObject::TryParse(ToHString(envStr), env) &&
-                    env.GetNamedBoolean(L"ok", false)) {
-                    const auto data = env.GetNamedObject(L"data");
-                    const uint32_t imported = static_cast<uint32_t>(data.GetNamedNumber(L"imported", 0));
-                    self->ImportSubUrlInput().Text(L"");
-                    self->ImportSubNameInput().Text(L"");
-                    ::BusterVPN::MotionHelper::HideModalAnimated(self->ImportModalOverlay(), self->ImportModalCard());
-                    self->LoadProfilesAndSettings();
-                    self->LoadSubscriptionsAsync();
-                    self->RunFuzzySearch(ToUtf8(self->SearchBox().Text()));
-                    self->ShowBannerToast(::BusterVPN::Localization::FormatCountToast(self->CurrentLang(), "sub_added", imported));
-                } else {
-                    const std::string err = env.HasKey(L"error")
-                        ? ToUtf8(env.GetNamedString(L"error", L"Subscription fetch failed"))
-                        : envStr;
-                    self->ImportModalStatusText().Foreground(ThemeBrush(L"BusterRoseBrush"));
-                    self->ImportModalStatusText().Text(ToHString(err));
-                    self->ImportModalStatusText().Visibility(Visibility::Visible);
-                }
+        return [envStr](MainWindow* self) {
+            self->ImportSubSubmitButton().IsEnabled(true);
+            JsonObject env;
+            if (JsonObject::TryParse(ToHString(envStr), env) &&
+                env.GetNamedBoolean(L"ok", false)) {
+                const auto data = env.GetNamedObject(L"data");
+                const uint32_t imported = static_cast<uint32_t>(data.GetNamedNumber(L"imported", 0));
+                self->ImportSubUrlInput().Text(L"");
+                self->ImportSubNameInput().Text(L"");
+                ::BusterVPN::MotionHelper::HideModalAnimated(self->ImportModalOverlay(), self->ImportModalCard());
+                self->LoadProfilesAndSettings();
+                self->LoadSubscriptionsAsync();
+                self->ShowBannerToast(::BusterVPN::Localization::FormatCountToast(self->CurrentLang(), "sub_added", imported));
+            } else {
+                const std::string err = env.HasKey(L"error")
+                    ? ToUtf8(env.GetNamedString(L"error", L"Subscription fetch failed"))
+                    : envStr;
+                self->ImportModalStatusText().Foreground(ThemeBrush(L"BusterRoseBrush"));
+                self->ImportModalStatusText().Text(ToHString(err));
+                self->ImportModalStatusText().Visibility(Visibility::Visible);
             }
-        });
-    }).detach();
+        };
+    }, &MainWindow::importInFlight_, [](MainWindow* self) {
+        self->ImportLinkSubmitButton().IsEnabled(true);
+        self->ImportSubSubmitButton().IsEnabled(true);
+        self->ImportModalStatusText().Text(::BusterVPN::Localization::Strings(self->CurrentLang()).workerError);
+    });
 }
 
 bool MainWindow::IsTunnelBusy() const {
@@ -2216,6 +2243,7 @@ void MainWindow::SetWindowMinimizedState(bool minimized) {
 
     windowMinimized_ = minimized;
     if (minimized) {
+        ipStarted_ = false;
         if (resizeDebounceTimer_) resizeDebounceTimer_.Stop();
         if (statusTimer_) statusTimer_.Stop();
         if (sessionTimer_) sessionTimer_.Stop();
@@ -2223,6 +2251,8 @@ void MainWindow::SetWindowMinimizedState(bool minimized) {
         StopRepeatingAnimations();
         ponyCompanion_.SetPaused(true);
     } else if (!windowHidden_) {
+        ShowStorageWarning();
+        PollServiceStatus();
         ponyCompanion_.SetPaused(false);
         if (PonyOverlayCanvas()) {
             ponyCompanion_.UpdateBounds(
@@ -2249,6 +2279,7 @@ void MainWindow::SetWindowMinimizedState(bool minimized) {
 
 void MainWindow::HideToTray() {
     windowHidden_ = true;
+    ipStarted_ = false;
     if (resizeDebounceTimer_) {
         resizeDebounceTimer_.Stop();
     }
@@ -2279,6 +2310,7 @@ void MainWindow::RestoreAndFocusWindow() {
     const bool wasHidden = windowHidden_;
     windowHidden_ = false;
     windowMinimized_ = false;
+    ShowStorageWarning();
     if (auto appWin = AppWindow()) {
         if (auto presenter = appWin.Presenter().try_as<winrt::Microsoft::UI::Windowing::OverlappedPresenter>()) {
             if (presenter.State() == winrt::Microsoft::UI::Windowing::OverlappedPresenterState::Minimized) {
@@ -2328,10 +2360,268 @@ void MainWindow::RestoreAndFocusWindow() {
     }
 }
 
-void MainWindow::LoadProfilesAndSettings() {
-    ClearError();
+// Only the continuation touches XAML. The pool holds a weak window and plain
+// input data, so closing the window cannot strand a worker with a raw this.
+void MainWindow::RunWorker(std::function<UiTask()> work, BusyFlag flag, UiTask failed) {
+    auto weak = get_weak();
+    auto finish = [weak, flag, failed](UiTask done) noexcept {
+        if (auto self = weak.get()) {
+            if (flag) (self.get()->*flag).store(false);
+            if (self->explicitQuitRequested_) return;
+            try {
+                if (done) {
+                    done(self.get());
+                    return;
+                }
+            } catch (...) {
+                ::BusterVPN::StartupLog::Info("Worker completion failed");
+            }
+            try {
+                if (failed) failed(self.get());
+                else self->ShowErrorW(::BusterVPN::Localization::Strings(self->CurrentLang()).workerError);
+            } catch (...) {
+                ::BusterVPN::StartupLog::Info("Worker recovery failed");
+            }
+        }
+    };
+    try {
+        auto queue = DispatcherQueue();
+        Windows::System::Threading::ThreadPool::RunAsync([queue, finish, work = std::move(work)](auto const&) {
+            UiTask done;
+            try {
+                done = work();
+            } catch (...) {
+                ::BusterVPN::StartupLog::Info("Background operation failed");
+            }
+            try {
+                queue.TryEnqueue([finish, done = std::move(done)] { finish(done); });
+            } catch (...) {
+                // A closed dispatcher no longer owns interactive controls.
+            }
+        });
+    } catch (...) {
+        finish({});
+    }
+}
 
-    const std::string profilesEnvelope = ::BusterVPN::FfiBridge::FuzzySearchProfilesJson("");
+void MainWindow::LoadProfilesAndSettings() {
+    const auto seq = ++loadSeq_;
+    const auto saved = settingsSaveGate_->latestSeq.load();
+    const bool readSettings = !savePending_;
+    RunWorker([seq, saved, readSettings] {
+        auto settings = readSettings ? ::BusterVPN::FfiBridge::LoadSettingsJson() : std::string{};
+        auto profiles = ::BusterVPN::FfiBridge::FuzzySearchProfilesJson("");
+        auto warnings = ::BusterVPN::FfiBridge::TakeStorageWarningsJson();
+        return [seq, saved, profiles = std::move(profiles), settings = std::move(settings),
+                warnings = std::move(warnings)](MainWindow* self) {
+            JsonArray list;
+            if (JsonArray::TryParse(ToHString(warnings), list) && list.Size()) self->storageWarning_ = true;
+            if (seq == self->loadSeq_) {
+                const bool current = !self->savePending_ && saved == self->settingsSaveGate_->latestSeq.load();
+                self->ApplyLoadedData(profiles, current ? settings : std::string{});
+            }
+            self->ShowStorageWarning();
+        };
+    });
+}
+
+void MainWindow::InitializeFeatureControls() {
+    auto weak = get_weak();
+    subscriptionTimer_ = DispatcherQueue().CreateTimer();
+    subscriptionTimer_.Interval(std::chrono::hours(1));
+    subscriptionTimer_.Tick([weak](auto const&, auto const&) {
+        if (auto self = weak.get()) self->RefreshSubscriptions(false);
+    });
+    AutoSubsToggle().Toggled([weak](auto const&, auto const&) {
+        if (auto self = weak.get(); self && !self->suppressToggleEvents_) {
+            self->autoRefresh_ = self->AutoSubsToggle().IsOn();
+            self->SubsInterval().IsEnabled(self->autoRefresh_);
+            if (!self->autoRefresh_) self->subscriptionTimer_.Stop();
+            self->PersistSettingsFromUi();
+        }
+    });
+    SubsInterval().SelectionChanged([weak](auto const&, auto const&) {
+        if (auto self = weak.get(); self && !self->suppressToggleEvents_) {
+            const auto idx = static_cast<size_t>(self->SubsInterval().SelectedIndex());
+            if (idx >= self->intervals_.size()) return;
+            self->hours_ = self->intervals_[idx];
+            self->PersistSettingsFromUi();
+        }
+    });
+    AdBlockToggle().Toggled([weak](auto const& sender, auto const& args) {
+        if (auto self = weak.get()) self->OnNetworkToggleChanged(sender, args);
+    });
+    DnsSelector().SelectionChanged([weak](auto const&, auto const&) {
+        if (auto self = weak.get(); self && !self->suppressToggleEvents_ && !self->IsTunnelBusy()) {
+            const auto index = static_cast<size_t>(self->DnsSelector().SelectedIndex());
+            if (index >= DnsNames.size()) return;
+            self->applyingDns_ = false;
+            self->editingDns_ = index == 4;
+            self->CustomDnsPanel().Visibility(self->editingDns_ ? Visibility::Visible : Visibility::Collapsed);
+            self->DnsError().Visibility(Visibility::Collapsed);
+            if (!self->editingDns_) {
+                self->dnsPreset_ = DnsNames[index];
+                self->PersistSettingsFromUi();
+            }
+        }
+    });
+    ApplyDnsButton().Click([weak](auto const&, auto const&) {
+        if (auto self = weak.get(); self && !self->IsTunnelBusy() && self->DnsSelector().SelectedIndex() == 4) {
+            auto text = ToUtf8(self->CustomDnsInput().Text());
+            std::replace(text.begin(), text.end(), ',', ' ');
+            std::istringstream input(text);
+            self->customDns_.clear();
+            for (std::string value; input >> value;) self->customDns_.push_back(value);
+            self->dnsPreset_ = "Custom";
+            self->editingDns_ = true;
+            self->applyingDns_ = true;
+            self->DnsError().Visibility(Visibility::Collapsed);
+            self->PersistSettingsFromUi();
+        }
+    });
+    ExportZipButton().Click([weak](auto const&, auto const&) {
+        if (auto self = weak.get()) self->ExportDiagnostics();
+    });
+}
+
+void MainWindow::LocalizeFeatures() {
+    const auto& s = ::BusterVPN::Localization::Strings(CurrentLang());
+    using Microsoft::UI::Xaml::Automation::AutomationProperties;
+    AutoSubsLabel().Text(s.autoSubs);
+    AdBlockLabel().Text(s.adBlock);
+    MissingAdsHint().Text(s.missingAds);
+    DnsHelp().Text(s.dnsHelp);
+    DnsLockHint().Text(s.lockHint);
+    ApplyDnsButton().Content(box_value(s.applyDns));
+    ExportZipButton().Content(box_value(s.exportZip));
+    TrafficUnavailable().Text(s.tunOnly);
+    SpeedLabel().Text(s.speed);
+    TotalsLabel().Text(s.session);
+    AutomationProperties::SetName(SubsInterval(), s.interval);
+    AutomationProperties::SetName(AutoSubsToggle(), s.autoSubs);
+    AutomationProperties::SetName(AdBlockToggle(), s.adBlock);
+    AutomationProperties::SetName(CustomDnsInput(), s.dnsHelp);
+    ToolTipService::SetToolTip(SubsInterval(), box_value(s.interval));
+    const bool suppressed = std::exchange(suppressToggleEvents_, true);
+    intervals_ = { 6, 12, 24, 48, 72 };
+    if (std::find(intervals_.begin(), intervals_.end(), hours_) == intervals_.end()) {
+        intervals_.push_back(hours_);
+        std::sort(intervals_.begin(), intervals_.end());
+    }
+    SubsInterval().Items().Clear();
+    for (const int hour : intervals_) {
+        SubsInterval().Items().Append(box_value(hstring(std::to_wstring(hour) + s.hours)));
+        if (hour == hours_) SubsInterval().SelectedIndex(static_cast<int32_t>(SubsInterval().Items().Size() - 1));
+    }
+    SubsInterval().IsEnabled(autoRefresh_);
+    DnsSelector().Items().Clear();
+    const wchar_t* labels[] = { s.dnsDefault, L"Cloudflare (1.1.1.1)", L"Quad9 (9.9.9.9)", L"AdGuard (94.140.14.14)", s.dnsCustom };
+    int32_t selected = 0;
+    for (size_t i = 0; i < DnsNames.size(); ++i) {
+        DnsSelector().Items().Append(box_value(hstring(labels[i])));
+        if (dnsPreset_ == DnsNames[i]) selected = static_cast<int32_t>(i);
+    }
+    if (editingDns_) selected = 4;
+    DnsSelector().SelectedIndex(selected);
+    CustomDnsPanel().Visibility(selected == 4 ? Visibility::Visible : Visibility::Collapsed);
+    suppressToggleEvents_ = suppressed;
+}
+
+void MainWindow::LoadCapabilities() {
+    RunWorker([seq = ++capsSeq_] {
+        auto raw = ::BusterVPN::FfiBridge::GetFeatureCapabilitiesJson();
+        return [seq, raw = std::move(raw)](MainWindow* self) {
+            if (seq != self->capsSeq_) return;
+            const auto data = JsonObject::Parse(ToHString(raw));
+            self->MissingAdsHint().Visibility(data.GetNamedBoolean(L"adblock_ruleset_present", false)
+                ? Visibility::Collapsed : Visibility::Visible);
+        };
+    });
+}
+
+void MainWindow::UpdateRefreshTimer() {
+    if (!autoRefresh_ || explicitQuitRequested_) {
+        subscriptionTimer_.Stop();
+    } else if (!subscriptionTimer_.IsRunning()) {
+        subscriptionTimer_.Start();
+        RefreshSubscriptions(false);
+    }
+}
+
+void MainWindow::RefreshSubscriptions(bool forceAll, std::string id) {
+    const bool scheduled = !forceAll && id.empty();
+    if (explicitQuitRequested_ || (scheduled && !autoRefresh_) || refreshingSubs_.exchange(true)) return;
+    RefreshAllSubsButton().IsEnabled(false);
+    SubscriptionsListPanel().IsHitTestVisible(false);
+    auto restore = [](MainWindow* self) {
+        self->RefreshAllSubsButton().IsEnabled(true);
+        self->SubscriptionsListPanel().IsHitTestVisible(true);
+    };
+    RunWorker([id, forceAll, scheduled, restore] {
+        auto result = id.empty() ? ::BusterVPN::FfiBridge::RefreshDueSubscriptionsJson(forceAll)
+                                 : ::BusterVPN::FfiBridge::UpdateSubscriptionJson(id);
+        return [raw = std::move(result), single = !id.empty(), scheduled, restore](MainWindow* self) {
+            restore(self);
+            auto env = JsonObject::Parse(ToHString(raw));
+            const auto& s = ::BusterVPN::Localization::Strings(self->CurrentLang());
+            if (!env.GetNamedBoolean(L"ok", false)) {
+                self->ShowErrorW(env.GetNamedString(L"error", s.workerError).c_str());
+                self->LoadSubscriptionsAsync();
+                return;
+            }
+            const auto count = single ? 1u : static_cast<uint32_t>(env.GetNamedNumber(L"updated"));
+            const auto failures = single ? JsonArray{} : env.GetNamedArray(L"failed");
+            if (scheduled && count == 0 && !failures.Size()) return;
+            self->LoadProfilesAndSettings();
+            self->LoadSubscriptionsAsync();
+            auto message = s.updatedSubs + std::to_wstring(count);
+            if (failures.Size()) {
+                message += std::wstring(L" · ") + s.failedSubs + std::to_wstring(failures.Size());
+                message += L" (" + std::wstring(failures.GetObjectAt(0).GetNamedString(L"name").c_str()).substr(0, 60) + L")";
+            }
+            if (!self->windowHidden_ && !self->windowMinimized_) self->ShowBannerToast(message);
+        };
+    }, &MainWindow::refreshingSubs_, [restore](MainWindow* self) {
+        restore(self);
+        self->ShowErrorW(::BusterVPN::Localization::Strings(self->CurrentLang()).workerError);
+    });
+}
+
+void MainWindow::ExportDiagnostics() {
+    if (exportingZip_.exchange(true)) return;
+    ExportZipButton().IsEnabled(false);
+    RunWorker([] {
+        const auto env = JsonObject::Parse(ToHString(::BusterVPN::FfiBridge::ExportDiagnosticsZipJson(nullptr)));
+        const auto path = env.GetNamedString(L"path", L"");
+        const auto error = env.GetNamedString(L"error", L"");
+        if (env.GetNamedBoolean(L"ok", false) && !path.empty()) {
+            // A PIDL bypasses shell argument parsing, including quotes in untrusted paths.
+            PIDLIST_ABSOLUTE item{};
+            if (SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, &item, 0, nullptr))) {
+                SHOpenFolderAndSelectItems(item, 0, nullptr, 0);
+                CoTaskMemFree(item);
+            }
+        }
+        return [path, error](MainWindow* self) {
+            self->ExportZipButton().IsEnabled(true);
+            const auto& s = ::BusterVPN::Localization::Strings(self->CurrentLang());
+            if (!path.empty()) self->ShowBannerToast(std::wstring(s.savedZip) + path.c_str());
+            else self->ShowErrorW(error.empty() ? s.workerError : error.c_str());
+        };
+    }, &MainWindow::exportingZip_, [](MainWindow* self) {
+        self->ExportZipButton().IsEnabled(true);
+        self->ShowErrorW(::BusterVPN::Localization::Strings(self->CurrentLang()).workerError);
+    });
+}
+
+void MainWindow::ShowStorageWarning() {
+    if (!storageWarning_ || windowHidden_ || windowMinimized_ || lastSettingsJson_.empty()) return;
+    storageWarning_ = false;
+    ShowBannerToast(::BusterVPN::Localization::Strings(CurrentLang()).quarantine);
+}
+
+void MainWindow::ApplyLoadedData(const std::string& profilesEnvelope, const std::string& settingsEnvelope) {
+    const bool first = lastSettingsJson_.empty();
     JsonObject parsedProfiles;
     if (JsonObject::TryParse(ToHString(profilesEnvelope), parsedProfiles) &&
         parsedProfiles.GetNamedBoolean(L"ok", false)) {
@@ -2372,13 +2662,29 @@ void MainWindow::LoadProfilesAndSettings() {
         }
     }
 
-    const std::string settingsEnvelope = ::BusterVPN::FfiBridge::LoadSettingsJson();
     JsonObject parsedSettings;
     if (JsonObject::TryParse(ToHString(settingsEnvelope), parsedSettings) &&
         parsedSettings.GetNamedBoolean(L"ok", false)) {
         const auto settingsObj = parsedSettings.GetNamedObject(L"data");
+        const bool changed = first || lastSettingsJson_ != ToUtf8(settingsObj.Stringify());
         lastSettingsJson_ = ToUtf8(settingsObj.Stringify());
         suppressToggleEvents_ = true;
+        AdBlockToggle().IsOn(settingsObj.GetNamedBoolean(L"adblock_enabled", false));
+        autoRefresh_ = settingsObj.GetNamedBoolean(L"auto_update_subscriptions", false);
+        AutoSubsToggle().IsOn(autoRefresh_);
+        hours_ = static_cast<int>(std::clamp(Counter(settingsObj, L"subscription_update_interval_hours", 24), 1.0, 168.0));
+        dnsPreset_ = SafeJsonString(settingsObj, L"dns_preset", "Default");
+        customDns_.clear();
+        // Keep URL paths, ordering and duplicates intact. Only split-tunnel lists normalize .exe names.
+        const auto servers = settingsObj.GetNamedArray(L"custom_dns_servers", JsonArray{});
+        for (uint32_t i = 0; i < servers.Size(); ++i) {
+            customDns_.push_back(ToUtf8(servers.GetStringAt(i)));
+        }
+        if (changed && !editingDns_) {
+            std::string text;
+            for (const auto& ip : customDns_) text += (text.empty() ? "" : ", ") + ip;
+            CustomDnsInput().Text(ToHString(text));
+        }
         TunToggle().IsOn(settingsObj.GetNamedBoolean(L"is_tun_enabled", false));
         ProxyToggle().IsOn(settingsObj.GetNamedBoolean(L"is_system_proxy_enabled", true));
         KillSwitchToggle().IsOn(settingsObj.GetNamedBoolean(L"kill_switch", false));
@@ -2405,9 +2711,9 @@ void MainWindow::LoadProfilesAndSettings() {
             if (st.HasKey(L"mode") && st.Lookup(L"mode").ValueType() == JsonValueType::String) {
                 splitMode_ = ToUtf8(st.GetNamedString(L"mode", L"bypass_selected"));
             }
-            splitBypassApps_ = JsonStringArrayToVector(st, L"bypass_apps");
-            splitProxyApps_ = JsonStringArrayToVector(st, L"proxy_apps");
-            const auto legacyApps = JsonStringArrayToVector(st, L"apps");
+            splitBypassApps_ = ReadExecutableList(st, L"bypass_apps");
+            splitProxyApps_ = ReadExecutableList(st, L"proxy_apps");
+            const auto legacyApps = ReadExecutableList(st, L"apps");
             if (splitMode_ == "proxy_selected") {
                 if (splitProxyApps_.empty() && !legacyApps.empty()) {
                     splitProxyApps_ = legacyApps;
@@ -2465,8 +2771,16 @@ void MainWindow::LoadProfilesAndSettings() {
         activeThemeId_ = ::BusterVPN::ThemeManager::ResolveActiveThemeId(activeThemeId_, mlpSecretUnlocked_);
         UpdateLanguageButtons(true);
         UpdatePresetButtonStyles(true);
+        if (changed) {
+            ApplyLanguage(activeLanguage_);
+            ApplyActiveTheme();
+            UpdateRefreshTimer();
+        }
+        if (first && !GetEnvironmentVariableW(L"BUSTERVPN_DATA_DIR", nullptr, 0)) ReadUpdateResult();
+    } else if (!settingsEnvelope.empty()) {
+        ShowErrorW(::BusterVPN::Localization::Strings(CurrentLang()).workerError);
     }
-
+    RunFuzzySearch(ToUtf8(SearchBox().Text()));
     RenderExternalIpBar();
     UpdateHeroVisualState();
     UpdateToggleStatusDots();
@@ -2551,6 +2865,7 @@ void MainWindow::RenderExternalIpBar() {
 }
 
 void MainWindow::RefreshExternalIpAsync(bool allowRetry) {
+    if (windowHidden_ || windowMinimized_ || !statusKnown_ || (IsTunnelBusy() && !EqualsIgnoreCase(currentStatus_, "connected"))) return;
     const bool connected = EqualsIgnoreCase(currentStatus_, "connected");
     if (connected && activeHttpPort_ == 0) {
         // Never fall back to a direct non-proxy check while VPN is connected.
@@ -2592,92 +2907,95 @@ void MainWindow::RefreshExternalIpAsync(bool allowRetry) {
     }
     RenderExternalIpBar();
     const uint16_t port = connected ? activeHttpPort_ : 0;
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, port, connected, allowRetry, gen]() {
+    RunWorker([port, connected, allowRetry, gen]() {
         const std::string envStr = ::BusterVPN::FfiBridge::FetchDiagnosticsJson(port);
-        queue.TryEnqueue([weak, envStr, connected, allowRetry, gen]() {
-            if (auto self = weak.get()) {
-                if (gen != self->ipFetchGen_.load()) {
-                    return;
-                }
-                self->ipFetchInFlight_.store(false);
-                // Discard stale lookup if tunnel connection state changed while request was in flight.
-                const bool stillConnected = EqualsIgnoreCase(self->currentStatus_, "connected");
-                if (stillConnected != connected) {
-                    if (!(self->ipRefreshTimer_ && self->ipRefreshTimer_.IsRunning())) {
-                        ::BusterVPN::MotionHelper::StopSpinSmoothly(self->IpRefreshIcon());
-                        if (self->ExternalIpRefreshButton()) {
-                            self->ExternalIpRefreshButton().IsEnabled(true);
-                        }
-                    }
-                    self->RenderExternalIpBar();
-                    return;
-                }
-
-                bool gotIp = false;
-                JsonObject env;
-                if (JsonObject::TryParse(ToHString(envStr), env) &&
-                    env.GetNamedBoolean(L"ok", false)) {
-                    const auto data = env.GetNamedObject(L"data");
-                    if (data.HasKey(L"ip_info") &&
-                        data.Lookup(L"ip_info").ValueType() == JsonValueType::Object) {
-                        const auto info = data.GetNamedObject(L"ip_info");
-                        const std::string ip = ToUtf8(info.GetNamedString(L"ip", L""));
-                        if (!ip.empty()) {
-                            gotIp = true;
-                            self->externalIp_ = ip;
-                            self->externalCountry_ = ToUtf8(info.GetNamedString(L"country", L""));
-                            self->externalCountryCode_ = ToUtf8(info.GetNamedString(L"country_code", L""));
-                            self->externalIsp_ = ToUtf8(info.GetNamedString(L"isp", L""));
-                            self->externalIpError_ = false;
-                        }
-                    }
-                    if (gotIp &&
-                        data.HasKey(L"dns_leak") &&
-                        data.Lookup(L"dns_leak").ValueType() == JsonValueType::Object &&
-                        data.HasKey(L"webrtc_leak") &&
-                        data.Lookup(L"webrtc_leak").ValueType() == JsonValueType::Object) {
-                        self->hasLeakSnapshot_ = true;
-                        self->dnsLeaking_ = data.GetNamedObject(L"dns_leak").GetNamedBoolean(L"is_leaking", false);
-                        self->webrtcLeaking_ = data.GetNamedObject(L"webrtc_leak").GetNamedBoolean(L"is_leaking", false);
-                    }
-                }
-
-                bool retryScheduled = false;
-                if (!gotIp) {
-                    if (connected) {
-                        self->externalIp_.clear();
-                        self->externalCountry_.clear();
-                        self->externalCountryCode_.clear();
-                        self->externalIsp_.clear();
-                        self->hasLeakSnapshot_ = false;
-                        self->externalIpError_ = true;
-                        if (allowRetry && self->ipRefreshTimer_) {
-                            retryScheduled = true;
-                            self->ipAutoRetryPending_ = false;
-                            self->ipRefreshTimer_.Stop();
-                            self->ipRefreshTimer_.Interval(std::chrono::milliseconds(2000));
-                            self->ipRefreshTimer_.Start();
-                        }
-                    } else {
-                        self->externalIpError_ = false;
-                    }
-                }
-
-                if (!retryScheduled) {
+        return [envStr, connected, allowRetry, gen](MainWindow* self) {
+            if (gen != self->ipFetchGen_.load()) {
+                return;
+            }
+            self->ipFetchInFlight_.store(false);
+            // Discard stale lookup if tunnel connection state changed while request was in flight.
+            const bool stillConnected = EqualsIgnoreCase(self->currentStatus_, "connected");
+            if (stillConnected != connected) {
+                if (!(self->ipRefreshTimer_ && self->ipRefreshTimer_.IsRunning())) {
                     ::BusterVPN::MotionHelper::StopSpinSmoothly(self->IpRefreshIcon());
                     if (self->ExternalIpRefreshButton()) {
                         self->ExternalIpRefreshButton().IsEnabled(true);
                     }
                 }
                 self->RenderExternalIpBar();
-                if (gotIp) {
-                    ::BusterVPN::MotionHelper::PlayFadeSwap(self->ExternalIpValueText(), 0.4f, 180);
+                return;
+            }
+
+            bool gotIp = false;
+            JsonObject env;
+            if (JsonObject::TryParse(ToHString(envStr), env) &&
+                env.GetNamedBoolean(L"ok", false)) {
+                const auto data = env.GetNamedObject(L"data");
+                if (data.HasKey(L"ip_info") &&
+                    data.Lookup(L"ip_info").ValueType() == JsonValueType::Object) {
+                    const auto info = data.GetNamedObject(L"ip_info");
+                    const std::string ip = ToUtf8(info.GetNamedString(L"ip", L""));
+                    if (!ip.empty()) {
+                        gotIp = true;
+                        self->externalIp_ = ip;
+                        self->externalCountry_ = ToUtf8(info.GetNamedString(L"country", L""));
+                        self->externalCountryCode_ = ToUtf8(info.GetNamedString(L"country_code", L""));
+                        self->externalIsp_ = ToUtf8(info.GetNamedString(L"isp", L""));
+                        self->externalIpError_ = false;
+                    }
+                }
+                if (gotIp &&
+                    data.HasKey(L"dns_leak") &&
+                    data.Lookup(L"dns_leak").ValueType() == JsonValueType::Object &&
+                    data.HasKey(L"webrtc_leak") &&
+                    data.Lookup(L"webrtc_leak").ValueType() == JsonValueType::Object) {
+                    self->hasLeakSnapshot_ = true;
+                    self->dnsLeaking_ = data.GetNamedObject(L"dns_leak").GetNamedBoolean(L"is_leaking", false);
+                    self->webrtcLeaking_ = data.GetNamedObject(L"webrtc_leak").GetNamedBoolean(L"is_leaking", false);
                 }
             }
-        });
-    }).detach();
+
+            bool retryScheduled = false;
+            if (!gotIp) {
+                if (connected) {
+                    self->externalIp_.clear();
+                    self->externalCountry_.clear();
+                    self->externalCountryCode_.clear();
+                    self->externalIsp_.clear();
+                    self->hasLeakSnapshot_ = false;
+                    self->externalIpError_ = true;
+                    if (allowRetry && self->ipRefreshTimer_) {
+                        retryScheduled = true;
+                        self->ipAutoRetryPending_ = false;
+                        self->ipRefreshTimer_.Stop();
+                        self->ipRefreshTimer_.Interval(std::chrono::milliseconds(2000));
+                        self->ipRefreshTimer_.Start();
+                    }
+                } else {
+                    self->externalIpError_ = false;
+                }
+            }
+
+            if (!retryScheduled) {
+                ::BusterVPN::MotionHelper::StopSpinSmoothly(self->IpRefreshIcon());
+                if (self->ExternalIpRefreshButton()) {
+                    self->ExternalIpRefreshButton().IsEnabled(true);
+                }
+            }
+            self->RenderExternalIpBar();
+            if (gotIp) {
+                ::BusterVPN::MotionHelper::PlayFadeSwap(self->ExternalIpValueText(), 0.4f, 180);
+            }
+        };
+    }, nullptr, [gen](MainWindow* self) {
+        if (self->ipFetchGen_.load() != gen) return;
+        self->ipFetchInFlight_.store(false);
+        self->externalIpError_ = true;
+        self->ExternalIpRefreshButton().IsEnabled(true);
+        ::BusterVPN::MotionHelper::StopSpinSmoothly(self->IpRefreshIcon());
+        self->RenderExternalIpBar();
+    });
 }
 
 void MainWindow::OnToggleHideIpClicked(IInspectable const&, RoutedEventArgs const&) {
@@ -2700,54 +3018,75 @@ void MainWindow::OnRefreshExternalIpClicked(IInspectable const&, RoutedEventArgs
 }
 
 void MainWindow::LoadSubscriptionsAsync() {
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue]() {
+    RunWorker([seq = ++subSeq_]() {
         const std::string envStr = ::BusterVPN::FfiBridge::LoadSubscriptionsJson();
-        queue.TryEnqueue([weak, envStr]() {
-            if (auto self = weak.get()) {
-                JsonObject env;
-                if (!JsonObject::TryParse(ToHString(envStr), env) ||
-                    !env.GetNamedBoolean(L"ok", false)) {
-                    return;
-                }
-                self->subscriptions_.clear();
-                const auto arr = env.GetNamedArray(L"data");
-                for (uint32_t i = 0; i < arr.Size(); ++i) {
-                    const auto obj = arr.GetObjectAt(i);
-                    SubscriptionEntry sub;
-                    sub.id = ToUtf8(obj.GetNamedString(L"id", L""));
-                    sub.title = ToUtf8(obj.GetNamedString(L"title", L"Subscription"));
-                    sub.url = ToUtf8(obj.GetNamedString(L"url", L""));
-                    sub.nodeCount = static_cast<uint32_t>(obj.GetNamedNumber(L"node_count", 0));
-                    if (obj.HasKey(L"last_error") &&
-                        obj.Lookup(L"last_error").ValueType() == JsonValueType::String) {
-                        sub.lastError = ToUtf8(obj.GetNamedString(L"last_error", L""));
-                    }
-                    if (obj.HasKey(L"user_info") &&
-                        obj.Lookup(L"user_info").ValueType() == JsonValueType::Object) {
-                        const auto ui = obj.GetNamedObject(L"user_info");
-                        sub.hasUserInfo = true;
-                        sub.usedBytes = static_cast<int64_t>(ui.GetNamedNumber(L"uploaded_bytes", 0)) +
-                                        static_cast<int64_t>(ui.GetNamedNumber(L"downloaded_bytes", 0));
-                        sub.totalBytes = static_cast<int64_t>(ui.GetNamedNumber(L"total_bytes", 0));
-                    }
-                    self->subscriptions_.push_back(std::move(sub));
-                }
-                self->subscriptionsDirty_ = true;
-                if (self->activeTab_ == ActiveTab::Servers) {
-                    self->RenderSubscriptions();
-                }
+        return [seq, envStr](MainWindow* self) {
+            if (seq != self->subSeq_) return;
+            JsonObject env;
+            if (!JsonObject::TryParse(ToHString(envStr), env) ||
+                !env.GetNamedBoolean(L"ok", false)) {
+                return;
             }
-        });
-    }).detach();
+            self->subscriptions_.clear();
+            const auto arr = env.GetNamedArray(L"data");
+            for (uint32_t i = 0; i < arr.Size(); ++i) {
+                const auto obj = arr.GetObjectAt(i);
+                SubscriptionEntry sub;
+                sub.id = ToUtf8(obj.GetNamedString(L"id", L""));
+                sub.title = ToUtf8(obj.GetNamedString(L"title", L"Subscription"));
+                sub.nodeCount = static_cast<uint32_t>(obj.GetNamedNumber(L"node_count", 0));
+                if (obj.HasKey(L"last_error") &&
+                    obj.Lookup(L"last_error").ValueType() == JsonValueType::String) {
+                    sub.lastError = ToUtf8(obj.GetNamedString(L"last_error", L""));
+                }
+                sub.usedBytes = Counter(obj, L"upload_bytes") + Counter(obj, L"download_bytes");
+                sub.totalBytes = Counter(obj, L"total_bytes");
+                sub.remainingBytes = Counter(obj, L"remaining_bytes", std::max(0.0, sub.totalBytes - sub.usedBytes));
+                const auto expiry = Counter(obj, L"expire_unix");
+                if (expiry < 32503680000.0) sub.expiry = static_cast<int64_t>(expiry);
+                sub.expired = obj.GetNamedBoolean(L"is_expired", false);
+                self->subscriptions_.push_back(std::move(sub));
+            }
+            self->subscriptionsDirty_ = true;
+            if (self->activeTab_ == ActiveTab::Servers) {
+                self->RenderSubscriptions();
+            }
+        };
+    });
+}
+
+void MainWindow::RenderTraffic() {
+    const bool connected = EqualsIgnoreCase(currentStatus_, "connected");
+    SessionTimerPill().Visibility(connected ? Visibility::Visible : Visibility::Collapsed);
+    TrafficStrip().Visibility(connected ? Visibility::Visible : Visibility::Collapsed);
+    if (!connected) return;
+    const bool en = CurrentLang() == ::BusterVPN::AppLang::En;
+    const auto visible = traffic_.available ? Visibility::Visible : Visibility::Collapsed;
+    SpeedPanel().Visibility(visible);
+    TotalsPanel().Visibility(visible);
+    TrafficUnavailable().Visibility(traffic_.available ? Visibility::Collapsed : Visibility::Visible);
+    if (traffic_.available) {
+        SpeedText().Text(hstring(L"↓ " + FormatTraffic(traffic_.rxSpeed, en, true) + L"  ↑ " + FormatTraffic(traffic_.txSpeed, en, true)));
+        TotalsText().Text(hstring(L"↓ " + FormatTraffic(traffic_.rx, en) + L"  ↑ " + FormatTraffic(traffic_.tx, en)));
+    }
 }
 
 void MainWindow::ApplyStatusToUi(const std::string& status, const std::string& activeProfile) {
     const std::string prevStatus = currentStatus_;
     currentStatus_ = status;
     activeProfileName_ = activeProfile;
-    const bool busy = IsTunnelBusy();
+    const bool busy = IsTunnelBusy() || !statusKnown_;
+    sessionObserved_ |= IsTunnelBusy() || serviceKillSwitchActive_;
+    settingsSaveGate_->busy.store(busy);
+    if (!EqualsIgnoreCase(status, "connected")) traffic_ = {};
+    RenderTraffic();
+    AdBlockToggle().IsEnabled(!busy);
+    DnsSelector().IsEnabled(!busy);
+    CustomDnsInput().IsEnabled(!busy);
+    ApplyDnsButton().IsEnabled(!busy);
+    AdBlockLock().Visibility(busy ? Visibility::Visible : Visibility::Collapsed);
+    DnsLock().Visibility(busy ? Visibility::Visible : Visibility::Collapsed);
+    DnsLockHint().Visibility(busy ? Visibility::Visible : Visibility::Collapsed);
     const auto lang = CurrentLang();
     const auto& s = ::BusterVPN::Localization::Strings(lang);
 
@@ -2839,7 +3178,7 @@ void MainWindow::ApplyStatusToUi(const std::string& status, const std::string& a
         externalIsp_.clear();
         hasLeakSnapshot_ = false;
         externalIpError_ = false;
-        if (ipRefreshTimer_) {
+        if (ipRefreshTimer_ && !windowHidden_ && !windowMinimized_) {
             ipAutoRetryPending_ = true;
             ipRefreshTimer_.Stop();
             ipRefreshTimer_.Interval(std::chrono::milliseconds(1200));
@@ -2854,7 +3193,7 @@ void MainWindow::ApplyStatusToUi(const std::string& status, const std::string& a
             RefreshExternalIpAsync(true);
         }
         RenderExternalIpBar();
-    } else if (EqualsIgnoreCase(status, "disconnected") && EqualsIgnoreCase(prevStatus, "connected")) {
+    } else if (EqualsIgnoreCase(status, "disconnected") && (EqualsIgnoreCase(prevStatus, "connected") || EqualsIgnoreCase(prevStatus, "disconnecting") || EqualsIgnoreCase(prevStatus, "connecting"))) {
         ipFetchGen_.fetch_add(1);
         ipFetchInFlight_.store(false);
         if (ipRefreshTimer_) {
@@ -3159,21 +3498,63 @@ void MainWindow::RenderSubscriptions() {
         titleText.Foreground(ThemeBrush(L"BusterTextPrimaryBrush"));
         meta.Children().Append(titleText);
 
-        std::wstring subtitle = ::BusterVPN::Utf8ToWide(sub.url);
-        if (sub.hasUserInfo && sub.totalBytes > 0) {
-            subtitle = std::wstring(s.trafficLabel) +
-                       ::BusterVPN::Utf8ToWide(FormatBytesCompact(sub.usedBytes) + " / " + FormatBytesCompact(sub.totalBytes));
+        titleText.TextTrimming(TextTrimming::CharacterEllipsis);
+        meta.Spacing(3);
+        const bool en = CurrentLang() == ::BusterVPN::AppLang::En;
+        auto caption = [&](const std::wstring& text, const wchar_t* color) {
+            TextBlock label;
+            label.Text(hstring(text));
+            label.FontFamily(bodyFont_);
+            label.FontSize(11.5);
+            label.Foreground(ThemeBrush(color));
+            label.TextTrimming(TextTrimming::CharacterEllipsis);
+            meta.Children().Append(label);
+        };
+        if (sub.totalBytes > 0) {
+            caption(FormatTraffic(sub.usedBytes, en) + L" / " + FormatTraffic(sub.totalBytes, en) +
+                L"   ·   " + s.remaining + FormatTraffic(sub.remainingBytes, en), L"BusterTextSecondaryBrush");
+            ProgressBar bar;
+            bar.Minimum(0);
+            bar.Maximum(100);
+            bar.Value(std::clamp(sub.usedBytes / sub.totalBytes * 100, 0.0, 100.0));
+            bar.Foreground(ThemeBrush(sub.expired ? L"BusterExpiredBrush" : L"BusterAccentBrush"));
+            bar.Background(ThemeBrush(L"BusterSubtleBorderBrush"));
+            bar.HorizontalAlignment(HorizontalAlignment::Stretch);
+            meta.Children().Append(bar);
         }
-        if (!sub.lastError.empty()) {
-            subtitle = ::BusterVPN::Utf8ToWide(sub.lastError);
+        if (sub.expiry > 0) {
+            std::tm date{};
+            const time_t expiry = sub.expiry;
+            if (localtime_s(&date, &expiry) == 0) {
+                wchar_t stamp[32]{};
+                std::wcsftime(stamp, std::size(stamp), en ? L"%Y-%m-%d" : L"%d.%m.%Y", &date);
+                StackPanel line;
+                line.Orientation(Orientation::Horizontal);
+                line.Spacing(8);
+                TextBlock until;
+                until.Text(hstring(std::wstring(s.expires) + stamp));
+                until.FontFamily(bodyFont_);
+                until.FontSize(11.5);
+                until.Foreground(ThemeBrush(L"BusterTextSecondaryBrush"));
+                line.Children().Append(until);
+                if (sub.expired) {
+                    Border badge;
+                    badge.CornerRadius(CornerRadiusHelper::FromUniformRadius(7));
+                    badge.Padding(ThicknessHelper::FromLengths(6, 0, 6, 0));
+                    badge.BorderBrush(ThemeBrush(L"BusterExpiredBrush"));
+                    badge.BorderThickness(ThicknessHelper::FromUniformLength(1));
+                    TextBlock text;
+                    text.Text(s.expired);
+                    text.FontFamily(bodyMediumFont_);
+                    text.FontSize(11);
+                    text.Foreground(ThemeBrush(L"BusterExpiredBrush"));
+                    badge.Child(text);
+                    line.Children().Append(badge);
+                }
+                meta.Children().Append(line);
+            }
         }
-        TextBlock subText;
-        subText.Text(winrt::hstring(subtitle));
-        subText.FontFamily(bodyLightFont_);
-        subText.FontSize(10.5);
-        subText.TextTrimming(TextTrimming::CharacterEllipsis);
-        subText.Foreground(sub.lastError.empty() ? ThemeBrush(L"BusterTextMutedBrush") : ThemeBrush(L"BusterRoseBrush"));
-        meta.Children().Append(subText);
+        if (!sub.lastError.empty()) caption(::BusterVPN::Utf8ToWide(sub.lastError), L"BusterExpiredBrush");
         Grid::SetColumn(meta, 0);
         row.Children().Append(meta);
 
@@ -3219,149 +3600,96 @@ void MainWindow::RenderSubscriptions() {
 }
 
 void MainWindow::ToggleFavoriteProfile(const std::string& profileId) {
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, profileId]() {
+    RunWorker([profileId]() {
         const std::string envStr = ::BusterVPN::FfiBridge::ToggleFavoriteProfileJson(profileId);
-        queue.TryEnqueue([weak, envStr]() {
-            if (auto self = weak.get()) {
-                JsonObject env;
-                if (JsonObject::TryParse(ToHString(envStr), env) &&
-                    env.GetNamedBoolean(L"ok", false)) {
-                    self->LoadProfilesAndSettings();
-                    self->RunFuzzySearch(ToUtf8(self->SearchBox().Text()));
-                } else {
-                    self->ShowError(envStr);
-                }
+        return [envStr](MainWindow* self) {
+            JsonObject env;
+            if (JsonObject::TryParse(ToHString(envStr), env) &&
+                env.GetNamedBoolean(L"ok", false)) {
+                self->LoadProfilesAndSettings();
+            } else {
+                self->ShowError(envStr);
             }
-        });
-    }).detach();
+        };
+    });
 }
 
 void MainWindow::DeleteProfileById(const std::string& profileId) {
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, profileId]() {
+    RunWorker([profileId]() {
         const std::string envStr = ::BusterVPN::FfiBridge::DeleteProfileJson(profileId);
-        queue.TryEnqueue([weak, envStr, profileId]() {
-            if (auto self = weak.get()) {
-                JsonObject env;
-                if (JsonObject::TryParse(ToHString(envStr), env) &&
-                    env.GetNamedBoolean(L"ok", false)) {
-                    if (self->selectedProfileId_ == profileId) {
-                        self->selectedProfileId_.clear();
-                    }
-                    self->LoadProfilesAndSettings();
-                    self->RunFuzzySearch(ToUtf8(self->SearchBox().Text()));
-                    self->ShowBannerToast(::BusterVPN::Localization::Strings(self->CurrentLang()).profileDeletedToast);
-                } else {
-                    self->ShowError(env.HasKey(L"error")
-                        ? ToUtf8(env.GetNamedString(L"error", L"Delete failed"))
-                        : envStr);
+        return [envStr, profileId](MainWindow* self) {
+            JsonObject env;
+            if (JsonObject::TryParse(ToHString(envStr), env) &&
+                env.GetNamedBoolean(L"ok", false)) {
+                if (self->selectedProfileId_ == profileId) {
+                    self->selectedProfileId_.clear();
                 }
+                self->LoadProfilesAndSettings();
+                self->ShowBannerToast(::BusterVPN::Localization::Strings(self->CurrentLang()).profileDeletedToast);
+            } else {
+                self->ShowError(env.HasKey(L"error")
+                    ? ToUtf8(env.GetNamedString(L"error", L"Delete failed"))
+                    : envStr);
             }
-        });
-    }).detach();
+        };
+    });
 }
 
 void MainWindow::RefreshSubscriptionById(const std::string& subId) {
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, subId]() {
-        const std::string envStr = ::BusterVPN::FfiBridge::UpdateSubscriptionJson(subId);
-        queue.TryEnqueue([weak, envStr]() {
-            if (auto self = weak.get()) {
-                JsonObject env;
-                if (JsonObject::TryParse(ToHString(envStr), env) &&
-                    env.GetNamedBoolean(L"ok", false)) {
-                    const auto data = env.GetNamedObject(L"data");
-                    const uint32_t imported = static_cast<uint32_t>(data.GetNamedNumber(L"imported", 0));
-                    self->LoadProfilesAndSettings();
-                    self->LoadSubscriptionsAsync();
-                    self->RunFuzzySearch(ToUtf8(self->SearchBox().Text()));
-                    self->ShowBannerToast(::BusterVPN::Localization::FormatCountToast(self->CurrentLang(), "sub_updated", imported));
-                } else {
-                    self->LoadSubscriptionsAsync();
-                    self->ShowError(env.HasKey(L"error")
-                        ? ToUtf8(env.GetNamedString(L"error", L"Subscription refresh failed"))
-                        : envStr);
-                }
-            }
-        });
-    }).detach();
+    RefreshSubscriptions(false, subId);
 }
 
 void MainWindow::DeleteSubscriptionById(const std::string& subId) {
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, subId]() {
+    RunWorker([subId]() {
         const std::string envStr = ::BusterVPN::FfiBridge::DeleteSubscriptionJson(subId);
-        queue.TryEnqueue([weak, envStr]() {
-            if (auto self = weak.get()) {
-                JsonObject env;
-                if (JsonObject::TryParse(ToHString(envStr), env) &&
-                    env.GetNamedBoolean(L"ok", false)) {
-                    self->LoadProfilesAndSettings();
-                    self->LoadSubscriptionsAsync();
-                    self->RunFuzzySearch(ToUtf8(self->SearchBox().Text()));
-                    self->ShowBannerToast(::BusterVPN::Localization::Strings(self->CurrentLang()).subDeletedToast);
-                } else {
-                    self->ShowError(envStr);
-                }
+        return [envStr](MainWindow* self) {
+            JsonObject env;
+            if (JsonObject::TryParse(ToHString(envStr), env) &&
+                env.GetNamedBoolean(L"ok", false)) {
+                self->LoadProfilesAndSettings();
+                self->LoadSubscriptionsAsync();
+                self->ShowBannerToast(::BusterVPN::Localization::Strings(self->CurrentLang()).subDeletedToast);
+            } else {
+                self->ShowError(envStr);
             }
-        });
-    }).detach();
+        };
+    });
 }
 
 void MainWindow::PollServiceStatus() {
-    if (actionInFlight_.load() || pollInFlight_.exchange(true)) {
-        return;
-    }
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue]() {
+    if (explicitQuitRequested_ || windowMinimized_ || windowHidden_ ||
+        actionInFlight_.load() || pollInFlight_.exchange(true)) return;
+    RunWorker([seq = statusSeq_] {
         ::BusterVPN::PipeClient client;
-        const auto res = client.GetStatus();
-        queue.TryEnqueue([weak, res]() {
-            if (auto self = weak.get()) {
-                self->pollInFlight_.store(false);
-                if (self->actionInFlight_.load()) {
-                    return;
-                }
-                if (!res.ok()) {
-                    self->ApplyStatusToUi("disconnected", "");
-                    return;
-                }
-                JsonObject resp;
-                if (JsonObject::TryParse(ToHString(res.responseLine), resp) &&
-                    resp.HasKey(L"result")) {
-                    const auto resultVal = resp.Lookup(L"result");
-                    if (resultVal.ValueType() == JsonValueType::Object) {
-                        const auto obj = resultVal.GetObject();
-                        const std::string status = ToUtf8(obj.GetNamedString(L"status", L"disconnected"));
-                        std::string active;
-                        if (obj.HasKey(L"active_profile") &&
-                            obj.Lookup(L"active_profile").ValueType() == JsonValueType::String) {
-                            active = ToUtf8(obj.GetNamedString(L"active_profile", L""));
-                        }
-                        self->serviceKillSwitchActive_ = obj.GetNamedBoolean(L"kill_switch", false);
-                        if (EqualsIgnoreCase(status, "connected") || EqualsIgnoreCase(status, "connecting")) {
-                            if (obj.HasKey(L"http_port") &&
-                                obj.Lookup(L"http_port").ValueType() == JsonValueType::Number) {
-                                const auto p = static_cast<uint16_t>(obj.GetNamedNumber(L"http_port", 0));
-                                if (p > 0) {
-                                    self->activeHttpPort_ = p;
-                                }
-                            }
-                        } else if (EqualsIgnoreCase(status, "disconnected") || EqualsIgnoreCase(status, "error")) {
-                            self->activeHttpPort_ = 0;
-                        }
-                        self->ApplyStatusToUi(status, active);
-                    }
-                }
+        auto res = client.GetStatus();
+        const bool offline = !res.ok() && ServiceAbsentOrStopped();
+        return [seq, res = std::move(res), offline](MainWindow* self) {
+            if (self->actionInFlight_.load() || self->statusSeq_ != seq) return;
+            if (!offline && !res.ok()) {
+                self->statusKnown_ = false;
+                self->ApplyStatusToUi(self->currentStatus_, self->activeProfileName_);
+                return;
             }
-        });
-    }).detach();
+            const auto obj = offline ? JsonObject{} : RequireServiceResult(res);
+            const auto status = offline ? std::string("disconnected") : ToUtf8(obj.GetNamedString(L"status"));
+            const bool connected = EqualsIgnoreCase(status, "connected");
+            self->statusKnown_ = true;
+            self->serviceKillSwitchActive_ = obj.GetNamedBoolean(L"kill_switch", false);
+            const auto port = Counter(obj, L"http_port");
+            self->activeHttpPort_ = connected && port <= 65535 ? static_cast<uint16_t>(port) : 0;
+            self->traffic_ = { Counter(obj, L"rx_bytes"), Counter(obj, L"tx_bytes"),
+                Counter(obj, L"rx_bytes_per_sec"), Counter(obj, L"tx_bytes_per_sec"),
+                static_cast<uint64_t>(std::min(Counter(obj, L"connected_duration_secs"), 1.0e12)),
+                obj.GetNamedBoolean(L"telemetry_available", false) };
+            if (connected && obj.HasKey(L"connected_duration_secs")) self->connectedSince_ = std::chrono::steady_clock::now();
+            self->ApplyStatusToUi(status, SafeJsonString(obj, L"active_profile"));
+            if (!self->ipStarted_ && !self->windowHidden_ && !self->windowMinimized_ &&
+                (connected || EqualsIgnoreCase(status, "disconnected"))) {
+                self->ipStarted_ = true;
+                if (!self->ipFetchInFlight_.load() && !self->ipRefreshTimer_.IsRunning()) self->RefreshExternalIpAsync();
+            }
+        };
+    }, &MainWindow::pollInFlight_);
 }
 
 ScrollViewer MainWindow::EnsureLogsInnerScrollViewer() {
@@ -3650,62 +3978,60 @@ void MainWindow::OnLogsScrollViewChanged(IInspectable const&, ScrollViewerViewCh
 }
 
 void MainWindow::RefreshLogsAndMetrics() {
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue]() {
+    if (metricsPending_.exchange(true)) return;
+    RunWorker([]() {
         const auto mem = ::BusterVPN::SystemMetrics::SampleMemoryUsage();
         ::BusterVPN::PipeClient client;
         const auto logsRes = client.GetLogs();
-        queue.TryEnqueue([weak, mem, logsRes]() {
-            if (auto self = weak.get()) {
-                const auto& s = ::BusterVPN::Localization::Strings(self->CurrentLang());
-                char ramBuf[64]{};
-                if (mem.singBox.running && mem.singBox.mb > 0.05) {
-                    std::snprintf(
-                        ramBuf,
-                        sizeof(ramBuf),
-                        "· %.0fM · SB %.0fM",
-                        mem.clientMb,
-                        mem.singBox.mb
-                    );
-                } else {
-                    std::snprintf(ramBuf, sizeof(ramBuf), "· %.0fM", mem.clientMb);
-                }
-                self->RamReadoutText().Text(ToHString(ramBuf));
+        return [mem, logsRes](MainWindow* self) {
+            if (self->windowHidden_ || self->windowMinimized_) return;
+            const auto& s = ::BusterVPN::Localization::Strings(self->CurrentLang());
+            char ramBuf[64]{};
+            if (mem.singBox.running && mem.singBox.mb > 0.05) {
+                std::snprintf(
+                    ramBuf,
+                    sizeof(ramBuf),
+                    "· %.0fM · SB %.0fM",
+                    mem.clientMb,
+                    mem.singBox.mb
+                );
+            } else {
+                std::snprintf(ramBuf, sizeof(ramBuf), "· %.0fM", mem.clientMb);
+            }
+            self->RamReadoutText().Text(ToHString(ramBuf));
 
-                char clientBuf[32]{};
-                std::snprintf(clientBuf, sizeof(clientBuf), "%.1f MB", mem.clientMb);
-                const std::wstring detail =
-                    std::wstring(s.ramPrefix) + s.ramClientLabel + L" " +
-                    ::BusterVPN::Utf8ToWide(clientBuf) +
-                    L" · sing-box.exe " + ::BusterVPN::Utf8ToWide(FormatProcMemText(mem.singBox, false)) +
-                    L" · xray.exe " + ::BusterVPN::Utf8ToWide(FormatProcMemText(mem.xray, false));
-                self->DetailedRamText().Text(winrt::hstring(detail));
+            char clientBuf[32]{};
+            std::snprintf(clientBuf, sizeof(clientBuf), "%.1f MB", mem.clientMb);
+            const std::wstring detail =
+                std::wstring(s.ramPrefix) + s.ramClientLabel + L" " +
+                ::BusterVPN::Utf8ToWide(clientBuf) +
+                L" · sing-box.exe " + ::BusterVPN::Utf8ToWide(FormatProcMemText(mem.singBox, false)) +
+                L" · xray.exe " + ::BusterVPN::Utf8ToWide(FormatProcMemText(mem.xray, false));
+            self->DetailedRamText().Text(winrt::hstring(detail));
 
-                if (logsRes.ok()) {
-                    JsonObject resp;
-                    if (JsonObject::TryParse(ToHString(logsRes.responseLine), resp) &&
-                        resp.HasKey(L"result") &&
-                        resp.Lookup(L"result").ValueType() == JsonValueType::Array) {
-                        const auto arr = resp.GetNamedArray(L"result");
-                        std::vector<std::string> sanitized;
-                        sanitized.reserve(arr.Size());
-                        for (uint32_t i = 0; i < arr.Size(); ++i) {
-                            const auto obj = arr.GetObjectAt(i);
-                            const std::string clean = ::BusterVPN::SystemMetrics::SanitizeLogLine(
-                                ToUtf8(obj.GetNamedString(L"text", L""))
-                            );
-                            if (!clean.empty()) {
-                                sanitized.push_back(clean);
-                            }
+            if (logsRes.ok()) {
+                JsonObject resp;
+                if (JsonObject::TryParse(ToHString(logsRes.responseLine), resp) &&
+                    resp.HasKey(L"result") &&
+                    resp.Lookup(L"result").ValueType() == JsonValueType::Array) {
+                    const auto arr = resp.GetNamedArray(L"result");
+                    std::vector<std::string> sanitized;
+                    sanitized.reserve(arr.Size());
+                    for (uint32_t i = 0; i < arr.Size(); ++i) {
+                        const auto obj = arr.GetObjectAt(i);
+                        const std::string clean = ::BusterVPN::SystemMetrics::SanitizeLogLine(
+                            ToUtf8(obj.GetNamedString(L"text", L""))
+                        );
+                        if (!clean.empty()) {
+                            sanitized.push_back(clean);
                         }
-                        self->logRingBuffer_.ReplaceAll(std::move(sanitized));
-                        self->UpdateLogViewerIncremental(self->logRingBuffer_.Snapshot());
                     }
+                    self->logRingBuffer_.ReplaceAll(std::move(sanitized));
+                    self->UpdateLogViewerIncremental(self->logRingBuffer_.Snapshot());
                 }
             }
-        });
-    }).detach();
+        };
+    }, &MainWindow::metricsPending_);
 }
 
 void MainWindow::RenderCoresStatus() {
@@ -3753,131 +4079,126 @@ void MainWindow::RenderCoresStatus() {
     }
 }
 
-void MainWindow::RefreshServiceAndCoresAsync() {
-    if (updateInstallInFlight_.load() || actionInFlight_.load() || coreUpdateInFlight_.load() ||
-        coreVerificationInFlight_.exchange(true)) return;
-    const bool active = EqualsIgnoreCase(currentStatus_, "connected");
+void MainWindow::RefreshServiceAndCoresAsync(bool notify) {
+    if (IsTunnelBusy() || updateInstallInFlight_.load() || actionInFlight_.load() || coreUpdateInFlight_.load() ||
+        coreVerificationInFlight_.exchange(true)) {
+        if (notify) ShowBannerToast(::BusterVPN::Localization::Strings(CurrentLang()).coreBusy);
+        return;
+    }
     const std::string coresDir = ResolveCoresDirectory();
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, active, coresDir]() {
-        const std::string conflictsEnv = ::BusterVPN::FfiBridge::CheckConflictsJson(active);
-        const std::string coresEnv = ::BusterVPN::FfiBridge::VerifyCoresJson(coresDir);
-        queue.TryEnqueue([weak, conflictsEnv, coresEnv]() {
-            if (auto self = weak.get()) {
-                self->coreVerificationInFlight_.store(false);
-                const auto lang = self->CurrentLang();
-                const auto& s = ::BusterVPN::Localization::Strings(lang);
+    RunWorker([notify, coresDir]() {
+        const std::string conflictsEnv = ::BusterVPN::FfiBridge::CheckConflictsJson(false);
+        const std::string coresEnv = CoreServiceIdle() ? ::BusterVPN::FfiBridge::VerifyCoresJson(coresDir) : std::string{};
+        return [notify, conflictsEnv, coresEnv](MainWindow* self) {
+            const auto lang = self->CurrentLang();
+            const auto& s = ::BusterVPN::Localization::Strings(lang);
 
-                JsonObject cEnv;
-                if (JsonObject::TryParse(ToHString(conflictsEnv), cEnv) &&
-                    cEnv.GetNamedBoolean(L"ok", false)) {
-                    const auto data = cEnv.GetNamedObject(L"data");
-                    std::string svcState = ToUtf8(data.GetNamedString(L"service_state", L"Unknown"));
-                    self->lastServiceState_ = svcState;
-                    self->ServiceStatusText().Text(
-                        winrt::hstring(std::wstring(s.svcStatePrefix) + ::BusterVPN::Localization::ServiceStateLabel(lang, svcState))
-                    );
-                    if (EqualsIgnoreCase(svcState, "Running")) {
-                        self->ServiceStatusDot().Fill(ThemeBrush(L"BusterEmeraldBrush"));
-                    } else if (EqualsIgnoreCase(svcState, "Stopped")) {
-                        self->ServiceStatusDot().Fill(ThemeBrush(L"BusterAmberBrush"));
-                    } else {
-                        self->ServiceStatusDot().Fill(ThemeBrush(L"BusterRoseBrush"));
-                    }
-
-                    std::vector<std::string> conflicts;
-                    if (data.HasKey(L"conflicting_processes") &&
-                        data.Lookup(L"conflicting_processes").ValueType() == JsonValueType::Array) {
-                        const auto arr = data.GetNamedArray(L"conflicting_processes");
-                        for (uint32_t i = 0; i < arr.Size(); ++i) {
-                            conflicts.push_back(ToUtf8(arr.GetStringAt(i)));
-                        }
-                    }
-                    uint32_t activeKsRules = 0;
-                    if (data.HasKey(L"active_kill_switch_rules") &&
-                        data.Lookup(L"active_kill_switch_rules").ValueType() == JsonValueType::Array) {
-                        activeKsRules = data.GetNamedArray(L"active_kill_switch_rules").Size();
-                    }
-                    uint32_t orphanedKsRules = 0;
-                    if (data.HasKey(L"orphaned_kill_switch_rules") &&
-                        data.Lookup(L"orphaned_kill_switch_rules").ValueType() == JsonValueType::Array) {
-                        orphanedKsRules = data.GetNamedArray(L"orphaned_kill_switch_rules").Size();
-                    }
-                    self->DiagnosticsSummaryText().Text(
-                        winrt::hstring(::BusterVPN::Localization::FormatConflictSummary(
-                            lang,
-                            conflicts,
-                            svcState,
-                            activeKsRules,
-                            orphanedKsRules
-                        ))
-                    );
+            if (notify && coresEnv.empty()) self->ShowBannerToast(s.coreBusy);
+            JsonObject cEnv;
+            if (JsonObject::TryParse(ToHString(conflictsEnv), cEnv) &&
+                cEnv.GetNamedBoolean(L"ok", false)) {
+                const auto data = cEnv.GetNamedObject(L"data");
+                std::string svcState = ToUtf8(data.GetNamedString(L"service_state", L"Unknown"));
+                self->lastServiceState_ = svcState;
+                self->ServiceStatusText().Text(
+                    winrt::hstring(std::wstring(s.svcStatePrefix) + ::BusterVPN::Localization::ServiceStateLabel(lang, svcState))
+                );
+                if (EqualsIgnoreCase(svcState, "Running")) {
+                    self->ServiceStatusDot().Fill(ThemeBrush(L"BusterEmeraldBrush"));
+                } else if (EqualsIgnoreCase(svcState, "Stopped")) {
+                    self->ServiceStatusDot().Fill(ThemeBrush(L"BusterAmberBrush"));
+                } else {
+                    self->ServiceStatusDot().Fill(ThemeBrush(L"BusterRoseBrush"));
                 }
 
-                JsonObject coreObj;
-                if (JsonObject::TryParse(ToHString(coresEnv), coreObj) &&
-                    coreObj.GetNamedBoolean(L"ok", false)) {
-                    const auto data = coreObj.GetNamedObject(L"data");
-                    const auto items = data.GetNamedArray(L"items");
-                    self->lastCoreItems_.clear();
-                    for (uint32_t i = 0; i < items.Size(); ++i) {
-                        const auto item = items.GetObjectAt(i);
-                        CoreItemSnapshot snap;
-                        snap.name = ToUtf8(item.GetNamedString(L"name", L""));
-                        snap.present = item.GetNamedBoolean(L"present", false);
-                        snap.hashMatches = item.GetNamedBoolean(L"hash_matches", false);
-                        self->lastCoreItems_.push_back(std::move(snap));
+                std::vector<std::string> conflicts;
+                if (data.HasKey(L"conflicting_processes") &&
+                    data.Lookup(L"conflicting_processes").ValueType() == JsonValueType::Array) {
+                    const auto arr = data.GetNamedArray(L"conflicting_processes");
+                    for (uint32_t i = 0; i < arr.Size(); ++i) {
+                        conflicts.push_back(ToUtf8(arr.GetStringAt(i)));
                     }
-                    self->RenderCoresStatus();
                 }
+                uint32_t activeKsRules = 0;
+                if (data.HasKey(L"active_kill_switch_rules") &&
+                    data.Lookup(L"active_kill_switch_rules").ValueType() == JsonValueType::Array) {
+                    activeKsRules = data.GetNamedArray(L"active_kill_switch_rules").Size();
+                }
+                uint32_t orphanedKsRules = 0;
+                if (data.HasKey(L"orphaned_kill_switch_rules") &&
+                    data.Lookup(L"orphaned_kill_switch_rules").ValueType() == JsonValueType::Array) {
+                    orphanedKsRules = data.GetNamedArray(L"orphaned_kill_switch_rules").Size();
+                }
+                self->DiagnosticsSummaryText().Text(
+                    winrt::hstring(::BusterVPN::Localization::FormatConflictSummary(
+                        lang,
+                        conflicts,
+                        svcState,
+                        activeKsRules,
+                        orphanedKsRules
+                    ))
+                );
             }
-        });
-    }).detach();
+
+            JsonObject coreObj;
+            if (JsonObject::TryParse(ToHString(coresEnv), coreObj) &&
+                coreObj.GetNamedBoolean(L"ok", false)) {
+                const auto data = coreObj.GetNamedObject(L"data");
+                const auto items = data.GetNamedArray(L"items");
+                self->lastCoreItems_.clear();
+                for (uint32_t i = 0; i < items.Size(); ++i) {
+                    const auto item = items.GetObjectAt(i);
+                    CoreItemSnapshot snap;
+                    snap.name = ToUtf8(item.GetNamedString(L"name", L""));
+                    snap.present = item.GetNamedBoolean(L"present", false);
+                    snap.hashMatches = item.GetNamedBoolean(L"hash_matches", false);
+                    self->lastCoreItems_.push_back(std::move(snap));
+                }
+                self->RenderCoresStatus();
+            }
+        };
+    }, &MainWindow::coreVerificationInFlight_);
 }
 
 void MainWindow::RunFuzzySearch(const std::string& query) {
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, query]() {
+    RunWorker([seq = ++searchSeq_, query]() {
         const std::string jsonEnv = ::BusterVPN::FfiBridge::FuzzySearchProfilesJson(query);
-        queue.TryEnqueue([weak, jsonEnv]() {
-            if (auto self = weak.get()) {
-                JsonObject env;
-                if (!JsonObject::TryParse(ToHString(jsonEnv), env) ||
-                    !env.GetNamedBoolean(L"ok", false)) {
-                    return;
-                }
-                const auto data = env.GetNamedObject(L"data");
-                const auto matches = data.GetNamedArray(L"matches");
-                self->filteredProfiles_.clear();
-                for (uint32_t i = 0; i < matches.Size(); ++i) {
-                    const auto m = matches.GetObjectAt(i);
-                    const auto prof = m.GetNamedObject(L"profile");
-                    ProfileEntry entry;
-                    entry.id = ToUtf8(prof.GetNamedString(L"id", L""));
-                    entry.name = ToUtf8(prof.GetNamedString(L"name", L"Unnamed"));
-                    entry.protocol = ToUtf8(m.GetNamedString(L"protocol", L""));
-                    if (m.HasKey(L"country_code") &&
-                        m.Lookup(L"country_code").ValueType() == JsonValueType::String) {
-                        entry.countryCode = ToUtf8(m.GetNamedString(L"country_code", L""));
-                    }
-                    if (prof.HasKey(L"host") && prof.Lookup(L"host").ValueType() == JsonValueType::String) {
-                        entry.host = ToUtf8(prof.GetNamedString(L"host", L""));
-                    }
-                    entry.port = static_cast<uint16_t>(prof.GetNamedNumber(L"port", 0));
-                    entry.group = ToUtf8(prof.GetNamedString(L"group", L""));
-                    entry.isFavorite = prof.GetNamedBoolean(L"is_favorite", false);
-                    if (prof.HasKey(L"last_latency_ms") &&
-                        prof.Lookup(L"last_latency_ms").ValueType() == JsonValueType::Number) {
-                        entry.latencyMs = static_cast<int64_t>(prof.GetNamedNumber(L"last_latency_ms", 0));
-                    }
-                    self->filteredProfiles_.push_back(std::move(entry));
-                }
-                self->RenderFilteredProfiles();
+        return [seq, jsonEnv](MainWindow* self) {
+            if (seq != self->searchSeq_) return;
+            JsonObject env;
+            if (!JsonObject::TryParse(ToHString(jsonEnv), env) ||
+                !env.GetNamedBoolean(L"ok", false)) {
+                return;
             }
-        });
-    }).detach();
+            const auto data = env.GetNamedObject(L"data");
+            const auto matches = data.GetNamedArray(L"matches");
+            self->filteredProfiles_.clear();
+            for (uint32_t i = 0; i < matches.Size(); ++i) {
+                const auto m = matches.GetObjectAt(i);
+                const auto prof = m.GetNamedObject(L"profile");
+                ProfileEntry entry;
+                entry.id = ToUtf8(prof.GetNamedString(L"id", L""));
+                entry.name = ToUtf8(prof.GetNamedString(L"name", L"Unnamed"));
+                entry.protocol = ToUtf8(m.GetNamedString(L"protocol", L""));
+                if (m.HasKey(L"country_code") &&
+                    m.Lookup(L"country_code").ValueType() == JsonValueType::String) {
+                    entry.countryCode = ToUtf8(m.GetNamedString(L"country_code", L""));
+                }
+                if (prof.HasKey(L"host") && prof.Lookup(L"host").ValueType() == JsonValueType::String) {
+                    entry.host = ToUtf8(prof.GetNamedString(L"host", L""));
+                }
+                entry.port = static_cast<uint16_t>(prof.GetNamedNumber(L"port", 0));
+                entry.group = ToUtf8(prof.GetNamedString(L"group", L""));
+                entry.isFavorite = prof.GetNamedBoolean(L"is_favorite", false);
+                if (prof.HasKey(L"last_latency_ms") &&
+                    prof.Lookup(L"last_latency_ms").ValueType() == JsonValueType::Number) {
+                    entry.latencyMs = static_cast<int64_t>(prof.GetNamedNumber(L"last_latency_ms", 0));
+                }
+                self->filteredProfiles_.push_back(std::move(entry));
+            }
+            self->RenderFilteredProfiles();
+        };
+    });
 }
 
 void MainWindow::RunPingAll() {
@@ -3893,78 +4214,74 @@ void MainWindow::RunPingAll() {
     }
     PingAllButton().IsEnabled(false);
 
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, showInlineStatus]() {
+    RunWorker([showInlineStatus]() {
         const std::string envStr = ::BusterVPN::FfiBridge::PingAllProfilesJson();
-        queue.TryEnqueue([weak, envStr, showInlineStatus]() {
-            if (auto self = weak.get()) {
-                self->pingInFlight_.store(false);
-                self->PingAllButton().IsEnabled(true);
-                const auto& loc = ::BusterVPN::Localization::Strings(self->CurrentLang());
-                JsonObject env;
-                if (JsonObject::TryParse(ToHString(envStr), env) &&
-                    env.GetNamedBoolean(L"ok", false)) {
-                    self->LoadProfilesAndSettings();
-                    self->RunFuzzySearch(ToUtf8(self->SearchBox().Text()));
-                    if (showInlineStatus) {
-                        self->ShowTransientQuickAnswer(loc.pingDoneText, 3000);
-                    }
-                    self->ShowBannerToast(loc.pingDoneToast);
-                } else {
-                    if (showInlineStatus) {
-                        self->ShowTransientQuickAnswer(loc.pingErrorText, 3000);
-                    }
-                    self->ShowBannerToast(loc.pingErrorText);
+        return [envStr, showInlineStatus](MainWindow* self) {
+            self->PingAllButton().IsEnabled(true);
+            const auto& loc = ::BusterVPN::Localization::Strings(self->CurrentLang());
+            JsonObject env;
+            if (JsonObject::TryParse(ToHString(envStr), env) &&
+                env.GetNamedBoolean(L"ok", false)) {
+                self->LoadProfilesAndSettings();
+                if (showInlineStatus) {
+                    self->ShowTransientQuickAnswer(loc.pingDoneText, 3000);
                 }
+                self->ShowBannerToast(loc.pingDoneToast);
+            } else {
+                if (showInlineStatus) {
+                    self->ShowTransientQuickAnswer(loc.pingErrorText, 3000);
+                }
+                self->ShowBannerToast(loc.pingErrorText);
             }
-        });
-    }).detach();
+        };
+    }, &MainWindow::pingInFlight_, [](MainWindow* self) {
+        self->PingAllButton().IsEnabled(true);
+        self->ShowBannerToast(::BusterVPN::Localization::Strings(self->CurrentLang()).workerError);
+    });
 }
 
 void MainWindow::RunQuickCommand(const std::string& command) {
     const auto& s = ::BusterVPN::Localization::Strings(CurrentLang());
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
 
     if (command == "status") {
         ShowPersistentQuickAnswer(s.statusQueryingText);
         const auto since = connectedSince_;
-        std::thread([weak, queue, since]() {
+        RunWorker([since] {
             ::BusterVPN::PipeClient client;
             const auto res = client.GetStatus();
-            queue.TryEnqueue([weak, res, since]() {
-                if (auto self = weak.get()) {
-                    const auto lang = self->CurrentLang();
-                    const auto& loc = ::BusterVPN::Localization::Strings(lang);
-                    if (!res.ok()) {
-                        self->QuickAnswerText().Text(loc.serviceUnavailableText);
-                        return;
-                    }
-                    long long secs = 0;
-                    if (since.has_value()) {
-                        secs = std::chrono::duration_cast<std::chrono::seconds>(
-                            std::chrono::steady_clock::now() - *since
-                        ).count();
-                    }
-                    const bool en = (lang == ::BusterVPN::AppLang::En);
-                    const std::wstring summary =
-                        (en ? L"Service: Active | Status: " : L"Служба: Активна | Статус: ") +
-                        ::BusterVPN::Localization::StatusLabel(lang, self->currentStatus_) +
-                        (en ? L" | Profile: " : L" | Профиль: ") +
-                        (self->activeProfileName_.empty()
-                            ? std::wstring(en ? L"None" : L"Нет")
-                            : ::BusterVPN::Utf8ToWide(self->activeProfileName_)) +
-                        (en ? L" | Uptime: " : L" | Аптайм: ") +
-                        std::to_wstring(secs) + (en ? L"s" : L"с");
-                    self->QuickAnswerText().Text(winrt::hstring(summary));
+            return [res, since](MainWindow* self) {
+                const auto lang = self->CurrentLang();
+                const auto& loc = ::BusterVPN::Localization::Strings(lang);
+                if (!res.ok()) {
+                    self->QuickAnswerText().Text(loc.serviceUnavailableText);
+                    return;
                 }
-            });
-        }).detach();
+                long long secs = 0;
+                if (since.has_value()) {
+                    secs = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - *since
+                    ).count();
+                }
+                const auto duration = Counter(RequireServiceResult(res), L"connected_duration_secs", static_cast<double>(secs));
+                secs = static_cast<long long>(std::min(duration, 1.0e12));
+                const bool en = (lang == ::BusterVPN::AppLang::En);
+                const std::wstring summary =
+                    (en ? L"Service: Active | Status: " : L"Служба: Активна | Статус: ") +
+                    ::BusterVPN::Localization::StatusLabel(lang, self->currentStatus_) +
+                    (en ? L" | Profile: " : L" | Профиль: ") +
+                    (self->activeProfileName_.empty()
+                        ? std::wstring(en ? L"None" : L"Нет")
+                        : ::BusterVPN::Utf8ToWide(self->activeProfileName_)) +
+                    (en ? L" | Uptime: " : L" | Аптайм: ") +
+                    std::to_wstring(secs) + (en ? L"s" : L"с");
+                self->QuickAnswerText().Text(winrt::hstring(summary));
+            };
+        });
         return;
     }
 
     if (command == "ip") {
+        if (!statusKnown_ || (IsTunnelBusy() && !EqualsIgnoreCase(currentStatus_, "connected"))) return;
         const bool connected = EqualsIgnoreCase(currentStatus_, "connected");
         const uint16_t port = connected ? activeHttpPort_ : 0;
         if (connected && port == 0) {
@@ -3973,44 +4290,42 @@ void MainWindow::RunQuickCommand(const std::string& command) {
         }
         ShowPersistentQuickAnswer(s.ipCheckingText);
         const bool maskIp = hideIp_;
-        std::thread([weak, queue, port, maskIp, connected]() {
+        RunWorker([port, maskIp, connected] {
             const std::string envStr = ::BusterVPN::FfiBridge::FetchDiagnosticsJson(port);
-            queue.TryEnqueue([weak, envStr, maskIp, connected]() {
-                if (auto self = weak.get()) {
-                    const auto lang = self->CurrentLang();
-                    const auto& loc = ::BusterVPN::Localization::Strings(lang);
-                    JsonObject env;
-                    if (!JsonObject::TryParse(ToHString(envStr), env) ||
-                        !env.GetNamedBoolean(L"ok", false)) {
-                        self->QuickAnswerText().Text(connected ? loc.externalIpProxyFailed : loc.ipErrorText);
-                        return;
-                    }
-                    const auto data = env.GetNamedObject(L"data");
-                    std::string ip;
-                    std::string country = "—";
-                    if (data.HasKey(L"ip_info") &&
-                        data.Lookup(L"ip_info").ValueType() == JsonValueType::Object) {
-                        const auto info = data.GetNamedObject(L"ip_info");
-                        ip = ToUtf8(info.GetNamedString(L"ip", L""));
-                        if (!ip.empty() && maskIp) ip = MaskIpAddress(ip);
-                        country = ToUtf8(info.GetNamedString(L"country", L"—"));
-                    }
-                    if (ip.empty()) {
-                        self->QuickAnswerText().Text(connected ? loc.externalIpProxyFailed : loc.ipErrorText);
-                        return;
-                    }
-                    const auto dns = data.GetNamedObject(L"dns_leak");
-                    const auto webrtc = data.GetNamedObject(L"webrtc_leak");
-                    const bool dnsLeak = dns.GetNamedBoolean(L"is_leaking", false);
-                    const bool rtcLeak = webrtc.GetNamedBoolean(L"is_leaking", false);
-                    const std::wstring summary =
-                        L"IP: " + ::BusterVPN::Utf8ToWide(ip + " (" + country + ")") +
-                        L" | " + (dnsLeak ? loc.dnsLeakBadge : loc.dnsOkBadge) +
-                        L" | " + (rtcLeak ? loc.webrtcLeakBadge : loc.webrtcOkBadge);
-                    self->QuickAnswerText().Text(winrt::hstring(summary));
+            return [envStr, maskIp, connected](MainWindow* self) {
+                const auto lang = self->CurrentLang();
+                const auto& loc = ::BusterVPN::Localization::Strings(lang);
+                JsonObject env;
+                if (!JsonObject::TryParse(ToHString(envStr), env) ||
+                    !env.GetNamedBoolean(L"ok", false)) {
+                    self->QuickAnswerText().Text(connected ? loc.externalIpProxyFailed : loc.ipErrorText);
+                    return;
                 }
-            });
-        }).detach();
+                const auto data = env.GetNamedObject(L"data");
+                std::string ip;
+                std::string country = "—";
+                if (data.HasKey(L"ip_info") &&
+                    data.Lookup(L"ip_info").ValueType() == JsonValueType::Object) {
+                    const auto info = data.GetNamedObject(L"ip_info");
+                    ip = ToUtf8(info.GetNamedString(L"ip", L""));
+                    if (!ip.empty() && maskIp) ip = MaskIpAddress(ip);
+                    country = ToUtf8(info.GetNamedString(L"country", L"—"));
+                }
+                if (ip.empty()) {
+                    self->QuickAnswerText().Text(connected ? loc.externalIpProxyFailed : loc.ipErrorText);
+                    return;
+                }
+                const auto dns = data.GetNamedObject(L"dns_leak");
+                const auto webrtc = data.GetNamedObject(L"webrtc_leak");
+                const bool dnsLeak = dns.GetNamedBoolean(L"is_leaking", false);
+                const bool rtcLeak = webrtc.GetNamedBoolean(L"is_leaking", false);
+                const std::wstring summary =
+                    L"IP: " + ::BusterVPN::Utf8ToWide(ip + " (" + country + ")") +
+                    L" | " + (dnsLeak ? loc.dnsLeakBadge : loc.dnsOkBadge) +
+                    L" | " + (rtcLeak ? loc.webrtcLeakBadge : loc.webrtcOkBadge);
+                self->QuickAnswerText().Text(winrt::hstring(summary));
+            };
+        });
         return;
     }
 
@@ -4044,51 +4359,47 @@ void MainWindow::RunServersTabSearch(const std::string& query) {
         RenderServersPage();
         return;
     }
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, query, seq]() {
+    RunWorker([query, seq]() {
         const std::string jsonEnv = ::BusterVPN::FfiBridge::FuzzySearchProfilesJson(query);
-        queue.TryEnqueue([weak, jsonEnv, seq]() {
-            if (auto self = weak.get()) {
-                if (seq != self->serversSearchSeq_.load()) {
-                    return;
-                }
-                JsonObject env;
-                if (!JsonObject::TryParse(ToHString(jsonEnv), env) ||
-                    !env.GetNamedBoolean(L"ok", false)) {
-                    return;
-                }
-                const auto data = env.GetNamedObject(L"data");
-                const auto matches = data.GetNamedArray(L"matches");
-                self->serversTabFilteredProfiles_.clear();
-                for (uint32_t i = 0; i < matches.Size(); ++i) {
-                    const auto m = matches.GetObjectAt(i);
-                    const auto prof = m.GetNamedObject(L"profile");
-                    ProfileEntry entry;
-                    entry.id = ToUtf8(prof.GetNamedString(L"id", L""));
-                    entry.name = ToUtf8(prof.GetNamedString(L"name", L"Unnamed"));
-                    entry.protocol = ToUtf8(m.GetNamedString(L"protocol", L""));
-                    if (m.HasKey(L"country_code") &&
-                        m.Lookup(L"country_code").ValueType() == JsonValueType::String) {
-                        entry.countryCode = ToUtf8(m.GetNamedString(L"country_code", L""));
-                    }
-                    if (prof.HasKey(L"host") && prof.Lookup(L"host").ValueType() == JsonValueType::String) {
-                        entry.host = ToUtf8(prof.GetNamedString(L"host", L""));
-                    }
-                    entry.port = static_cast<uint16_t>(prof.GetNamedNumber(L"port", 0));
-                    entry.group = ToUtf8(prof.GetNamedString(L"group", L""));
-                    entry.isFavorite = prof.GetNamedBoolean(L"is_favorite", false);
-                    if (prof.HasKey(L"last_latency_ms") &&
-                        prof.Lookup(L"last_latency_ms").ValueType() == JsonValueType::Number) {
-                        entry.latencyMs = static_cast<int64_t>(prof.GetNamedNumber(L"last_latency_ms", 0));
-                    }
-                    self->serversTabFilteredProfiles_.push_back(std::move(entry));
-                }
-                self->serversSearchActive_ = true;
-                self->RenderServersPage();
+        return [jsonEnv, seq](MainWindow* self) {
+            if (seq != self->serversSearchSeq_.load()) {
+                return;
             }
-        });
-    }).detach();
+            JsonObject env;
+            if (!JsonObject::TryParse(ToHString(jsonEnv), env) ||
+                !env.GetNamedBoolean(L"ok", false)) {
+                return;
+            }
+            const auto data = env.GetNamedObject(L"data");
+            const auto matches = data.GetNamedArray(L"matches");
+            self->serversTabFilteredProfiles_.clear();
+            for (uint32_t i = 0; i < matches.Size(); ++i) {
+                const auto m = matches.GetObjectAt(i);
+                const auto prof = m.GetNamedObject(L"profile");
+                ProfileEntry entry;
+                entry.id = ToUtf8(prof.GetNamedString(L"id", L""));
+                entry.name = ToUtf8(prof.GetNamedString(L"name", L"Unnamed"));
+                entry.protocol = ToUtf8(m.GetNamedString(L"protocol", L""));
+                if (m.HasKey(L"country_code") &&
+                    m.Lookup(L"country_code").ValueType() == JsonValueType::String) {
+                    entry.countryCode = ToUtf8(m.GetNamedString(L"country_code", L""));
+                }
+                if (prof.HasKey(L"host") && prof.Lookup(L"host").ValueType() == JsonValueType::String) {
+                    entry.host = ToUtf8(prof.GetNamedString(L"host", L""));
+                }
+                entry.port = static_cast<uint16_t>(prof.GetNamedNumber(L"port", 0));
+                entry.group = ToUtf8(prof.GetNamedString(L"group", L""));
+                entry.isFavorite = prof.GetNamedBoolean(L"is_favorite", false);
+                if (prof.HasKey(L"last_latency_ms") &&
+                    prof.Lookup(L"last_latency_ms").ValueType() == JsonValueType::Number) {
+                    entry.latencyMs = static_cast<int64_t>(prof.GetNamedNumber(L"last_latency_ms", 0));
+                }
+                self->serversTabFilteredProfiles_.push_back(std::move(entry));
+            }
+            self->serversSearchActive_ = true;
+            self->RenderServersPage();
+        };
+    });
 }
 
 void MainWindow::OnSearchResultSelected(IInspectable const&, SelectionChangedEventArgs const&) {
@@ -4171,6 +4482,11 @@ void MainWindow::PersistSettingsFromUi() {
     if (!JsonObject::TryParse(ToHString(lastSettingsJson_), settingsObj)) {
         return;
     }
+    settingsObj.SetNamedValue(L"auto_update_subscriptions", JsonValue::CreateBooleanValue(autoRefresh_));
+    settingsObj.SetNamedValue(L"subscription_update_interval_hours", JsonValue::CreateNumberValue(hours_));
+    settingsObj.SetNamedValue(L"adblock_enabled", JsonValue::CreateBooleanValue(AdBlockToggle().IsOn()));
+    settingsObj.SetNamedValue(L"dns_preset", JsonValue::CreateStringValue(ToHString(dnsPreset_)));
+    settingsObj.SetNamedValue(L"custom_dns_servers", VectorToJsonArray(customDns_));
     settingsObj.SetNamedValue(L"is_tun_enabled", JsonValue::CreateBooleanValue(TunToggle().IsOn()));
     settingsObj.SetNamedValue(L"is_system_proxy_enabled", JsonValue::CreateBooleanValue(ProxyToggle().IsOn()));
     settingsObj.SetNamedValue(L"kill_switch", JsonValue::CreateBooleanValue(KillSwitchToggle().IsOn()));
@@ -4209,39 +4525,41 @@ void MainWindow::PersistSettingsFromUi() {
 
     const std::string updatedJson = ToUtf8(settingsObj.Stringify());
     lastSettingsJson_ = updatedJson;
-    const bool tunnelBusy = IsTunnelBusy();
+    savePending_ = true;
+    const bool tunnelBusy = IsTunnelBusy() || actionInFlight_.load() || !statusKnown_;
     auto gate = settingsSaveGate_;
     const uint64_t seq = gate->latestSeq.fetch_add(1) + 1;
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-
-    // Persist settings off the UI thread without pinning MainWindow COM lifetime across disk I/O.
-    std::thread([gate, weak, queue, updatedJson, tunnelBusy, seq]() {
+    auto recover = [seq](MainWindow* self) {
+        if (seq != self->settingsSaveGate_->latestSeq.load()) return;
+        self->savePending_ = false;
+        self->ShowErrorW(::BusterVPN::Localization::Strings(self->CurrentLang()).workerError);
+        self->LoadProfilesAndSettings();
+    };
+    RunWorker([gate, updatedJson, tunnelBusy, seq]() -> UiTask {
         std::lock_guard<std::mutex> guard(gate->mutex);
-        if (seq < gate->latestSeq.load()) {
-            return;
-        }
-        const std::string respStr = ::BusterVPN::FfiBridge::SaveSettingsJson(updatedJson, tunnelBusy);
-        queue.TryEnqueue([gate, weak, respStr, seq]() {
-            if (seq < gate->latestSeq.load()) {
+        if (seq != gate->latestSeq.load()) return [](MainWindow*) {};
+        auto raw = ::BusterVPN::FfiBridge::SaveSettingsJson(updatedJson, tunnelBusy || gate->busy.load());
+        return [seq, raw = std::move(raw)](MainWindow* self) {
+            if (seq != self->settingsSaveGate_->latestSeq.load()) return;
+            self->savePending_ = false;
+            const auto response = JsonObject::Parse(ToHString(raw));
+            const bool applying = std::exchange(self->applyingDns_, false);
+            if (response.GetNamedBoolean(L"ok", false)) {
+                if (applying) self->editingDns_ = false;
+                self->ClearError();
+                self->UpdateRefreshTimer();
                 return;
             }
-            if (auto self = weak.get()) {
-                JsonObject respObj;
-                if (JsonObject::TryParse(ToHString(respStr), respObj) &&
-                    respObj.GetNamedBoolean(L"ok", false)) {
-                    self->ClearError();
-                } else {
-                    self->ShowError(respObj.HasKey(L"error")
-                        ? ToUtf8(respObj.GetNamedString(L"error", L"Failed to save settings"))
-                        : respStr);
-                    self->LoadProfilesAndSettings();
-                    self->ApplyActiveTheme();
-                    self->RebuildThemesGrid();
-                }
+            const auto error = response.GetNamedString(L"error");
+            if (applying && self->dnsPreset_ == "Custom") {
+                self->DnsError().Text(error);
+                self->DnsError().Visibility(Visibility::Visible);
+            } else {
+                self->ShowError(ToUtf8(error));
             }
-        });
-    }).detach();
+            self->LoadProfilesAndSettings();
+        };
+    }, nullptr, recover);
 }
 
 void MainWindow::OnNetworkToggleChanged(IInspectable const&, RoutedEventArgs const&) {
@@ -4300,12 +4618,18 @@ void MainWindow::OnLangEnClicked(IInspectable const&, RoutedEventArgs const&) {
 }
 
 void MainWindow::ConnectProfileId(const std::string& profileId) {
-    if (coreUpdateInFlight_.load() || updateInstallInFlight_.load() || actionInFlight_.exchange(true)) {
+    if (savePending_ || presetPending_.load() || !statusKnown_ || lastSettingsJson_.empty() ||
+        coreVerificationInFlight_.load() || coreUpdateInFlight_.load() || updateInstallInFlight_.load() ||
+        EqualsIgnoreCase(currentStatus_, "connecting") || EqualsIgnoreCase(currentStatus_, "disconnecting") ||
+        actionInFlight_.exchange(true)) {
+        ShowBannerToast(::BusterVPN::Localization::Strings(CurrentLang()).waitOperation);
         return;
     }
     ClearError();
 
     const bool shouldDisconnect = EqualsIgnoreCase(currentStatus_, "connected");
+    ++smartSeq_;
+    ++statusSeq_;
     const bool tunEnabled = TunToggle().IsOn();
     const bool sysProxy = ProxyToggle().IsOn();
     const bool killSwitch = KillSwitchToggle().IsOn();
@@ -4313,11 +4637,10 @@ void MainWindow::ConnectProfileId(const std::string& profileId) {
     // Immediately reflect Connecting/Disconnecting visual motion (orbit arc + ripple) with zero click lag.
     ApplyStatusToUi(shouldDisconnect ? "disconnecting" : "connecting", activeProfileName_);
 
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, shouldDisconnect, profileId, tunEnabled, sysProxy, killSwitch, lang]() {
+    RunWorker([shouldDisconnect, profileId, tunEnabled, sysProxy, killSwitch, lang]() {
         std::string errorMsg;
         uint16_t connectedPort = 0;
+        bool missingAds = false;
         ::BusterVPN::PipeClient client;
 
         if (shouldDisconnect) {
@@ -4341,6 +4664,7 @@ void MainWindow::ConnectProfileId(const std::string& profileId) {
                     : buildJson;
             } else {
                 const auto dataObj = buildObj.GetNamedObject(L"data");
+                missingAds = dataObj.GetNamedBoolean(L"adblock_ruleset_missing", false);
                 const auto connectParams = dataObj.GetNamedObject(L"connect_params");
                 const uint16_t httpPort = static_cast<uint16_t>(dataObj.GetNamedNumber(L"http_port", 0));
                 const uint16_t socksPort = static_cast<uint16_t>(dataObj.GetNamedNumber(L"socks_port", 0));
@@ -4364,24 +4688,25 @@ void MainWindow::ConnectProfileId(const std::string& profileId) {
             }
         }
 
-        queue.TryEnqueue([weak, errorMsg, connectedPort, shouldDisconnect, killSwitch]() {
-            if (auto self = weak.get()) {
-                self->actionInFlight_.store(false);
-                self->activeHttpPort_ = shouldDisconnect ? 0 : connectedPort;
-                if (!errorMsg.empty()) {
-                    self->ShowError(errorMsg);
-                    if (killSwitch || errorMsg.find("Kill Switch") != std::string::npos) {
-                        self->trayAndHotkey_.ShowNotification(
-                            ::BusterVPN::Localization::Strings(self->CurrentLang()).connectErrorTitle,
-                            ::BusterVPN::Utf8ToWide(errorMsg),
-                            true
-                        );
-                    }
+        return [missingAds, errorMsg, connectedPort, shouldDisconnect, killSwitch](MainWindow* self) {
+            if (missingAds) self->ShowBannerToast(::BusterVPN::Localization::Strings(self->CurrentLang()).missingAds);
+            self->activeHttpPort_ = shouldDisconnect ? 0 : connectedPort;
+            if (!errorMsg.empty()) {
+                self->ShowError(errorMsg);
+                if (killSwitch || errorMsg.find("Kill Switch") != std::string::npos) {
+                    self->trayAndHotkey_.ShowNotification(
+                        ::BusterVPN::Localization::Strings(self->CurrentLang()).connectErrorTitle,
+                        ::BusterVPN::Utf8ToWide(errorMsg),
+                        true
+                    );
                 }
-                self->PollServiceStatus();
             }
-        });
-    }).detach();
+            self->PollServiceStatus();
+        };
+    }, &MainWindow::actionInFlight_, [](MainWindow* self) {
+        self->PollServiceStatus();
+        self->ShowErrorW(::BusterVPN::Localization::Strings(self->CurrentLang()).workerError);
+    });
 }
 
 void MainWindow::OnConnectClicked(IInspectable const&, RoutedEventArgs const&) {
@@ -4393,18 +4718,20 @@ void MainWindow::OnConnectClicked(IInspectable const&, RoutedEventArgs const&) {
 }
 
 void MainWindow::OnSmartConnectClicked(IInspectable const&, RoutedEventArgs const&) {
-    if (IsTunnelBusy()) {
-        return;
-    }
-    const std::string smartEnv = ::BusterVPN::FfiBridge::SmartConnectProfileJson();
-    JsonObject env;
-    if (!JsonObject::TryParse(ToHString(smartEnv), env) || !env.GetNamedBoolean(L"ok", false)) {
-        ShowErrorW(::BusterVPN::Localization::Strings(CurrentLang()).smartConnectNoProfiles);
-        return;
-    }
-    const std::string targetId = ToUtf8(env.GetNamedObject(L"data").GetNamedString(L"id", L""));
-    selectedProfileId_ = targetId;
-    ConnectProfileId(targetId);
+    if (IsTunnelBusy() || !statusKnown_ || smartPending_.exchange(true)) return;
+    RunWorker([seq = ++smartSeq_, generation = loadSeq_] {
+        auto result = ::BusterVPN::FfiBridge::SmartConnectProfileJson();
+        return [seq, generation, raw = std::move(result)](MainWindow* self) {
+            if (self->IsTunnelBusy() || self->smartSeq_ != seq || generation != self->loadSeq_) return;
+            JsonObject env;
+            if (!JsonObject::TryParse(ToHString(raw), env) || !env.GetNamedBoolean(L"ok", false)) {
+                self->ShowErrorW(::BusterVPN::Localization::Strings(self->CurrentLang()).smartConnectNoProfiles);
+                return;
+            }
+            self->selectedProfileId_ = ToUtf8(env.GetNamedObject(L"data").GetNamedString(L"id"));
+            self->ConnectProfileId(self->selectedProfileId_);
+        };
+    }, &MainWindow::smartPending_);
 }
 
 void MainWindow::OnPingAllClicked(IInspectable const&, RoutedEventArgs const&) {
@@ -4416,57 +4743,30 @@ void MainWindow::OnRefreshAllSubsClicked(IInspectable const&, RoutedEventArgs co
         ShowBannerToast(::BusterVPN::Localization::Strings(CurrentLang()).noSubsToast);
         return;
     }
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::vector<std::string> ids;
-    for (const auto& s : subscriptions_) {
-        ids.push_back(s.id);
-    }
-    RefreshAllSubsButton().IsEnabled(false);
-    std::thread([weak, queue, ids]() {
-        uint32_t totalImported = 0;
-        for (const auto& id : ids) {
-            const std::string envStr = ::BusterVPN::FfiBridge::UpdateSubscriptionJson(id);
-            JsonObject env;
-            if (JsonObject::TryParse(ToHString(envStr), env) && env.GetNamedBoolean(L"ok", false)) {
-                totalImported += static_cast<uint32_t>(
-                    env.GetNamedObject(L"data").GetNamedNumber(L"imported", 0)
-                );
-            }
-        }
-        queue.TryEnqueue([weak, totalImported]() {
-            if (auto self = weak.get()) {
-                self->RefreshAllSubsButton().IsEnabled(true);
-                self->LoadProfilesAndSettings();
-                self->LoadSubscriptionsAsync();
-                self->RunFuzzySearch(ToUtf8(self->SearchBox().Text()));
-                self->ShowBannerToast(::BusterVPN::Localization::FormatCountToast(self->CurrentLang(), "subs_refreshed", totalImported));
-            }
-        });
-    }).detach();
+    RefreshSubscriptions(true);
 }
 
 void MainWindow::ApplyPreset(const std::string& presetId) {
+    if (savePending_ || lastSettingsJson_.empty() || presetPending_.exchange(true)) {
+        ShowBannerToast(::BusterVPN::Localization::Strings(CurrentLang()).waitOperation);
+        return;
+    }
     activePresetId_ = presetId;
     UpdatePresetButtonStyles(false);
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, presetId]() {
+    RunWorker([presetId]() {
         const std::string envStr = ::BusterVPN::FfiBridge::ApplyRoutingPresetJson(presetId);
-        queue.TryEnqueue([weak, envStr]() {
-            if (auto self = weak.get()) {
-                const auto& loc = ::BusterVPN::Localization::Strings(self->CurrentLang());
-                JsonObject env;
-                if (JsonObject::TryParse(ToHString(envStr), env) &&
-                    env.GetNamedBoolean(L"ok", false)) {
-                    self->LoadProfilesAndSettings();
-                    self->ShowTransientQuickAnswer(loc.presetAppliedText, 3000);
-                } else {
-                    self->ShowErrorW(loc.presetErrorText);
-                }
+        return [envStr](MainWindow* self) {
+            const auto& loc = ::BusterVPN::Localization::Strings(self->CurrentLang());
+            JsonObject env;
+            if (JsonObject::TryParse(ToHString(envStr), env) &&
+                env.GetNamedBoolean(L"ok", false)) {
+                self->LoadProfilesAndSettings();
+                self->ShowTransientQuickAnswer(loc.presetAppliedText, 3000);
+            } else {
+                self->ShowErrorW(loc.presetErrorText);
             }
-        });
-    }).detach();
+        };
+    }, &MainWindow::presetPending_);
 }
 
 void MainWindow::OnPresetExceptRuClicked(IInspectable const&, RoutedEventArgs const&) {
@@ -4597,73 +4897,72 @@ void MainWindow::StartUpdateCheckAsync(bool silentIfErrorOrUpToDate) {
         RenderUpdateUiState();
     }
 
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, silentIfErrorOrUpToDate]() {
+    RunWorker([silentIfErrorOrUpToDate]() {
         const std::string envStr = ::BusterVPN::FfiBridge::CheckUpdateJson();
-        queue.TryEnqueue([weak, envStr, silentIfErrorOrUpToDate]() {
-            if (auto self = weak.get()) {
-                self->updateCheckInFlight_.store(false);
-                if (self->explicitQuitRequested_ || self->updateInstallInFlight_.load()) {
-                    return;
-                }
-                const bool en = (self->CurrentLang() == ::BusterVPN::AppLang::En);
-                JsonObject env;
-                if (!JsonObject::TryParse(ToHString(envStr), env) ||
-                    !env.GetNamedBoolean(L"ok", false)) {
-                    LogUpdateError(envStr);
-                    if (!silentIfErrorOrUpToDate) {
-                        self->lastUpdateError_ = env && env.HasKey(L"error")
-                            ? ToUtf8(env.GetNamedString(L"error", L"Update check failed"))
-                            : envStr;
-                        self->updateState_ = UpdateState::Error;
-                        self->RenderUpdateUiState();
-                    }
-                    return;
-                }
-
-                const auto data = env.GetNamedObject(L"data");
-                const bool avail = data.GetNamedBoolean(L"update_available", false);
-                const std::string latest = ToUtf8(data.GetNamedString(L"latest_version", L"2.2"));
-                const std::string notes = (data.HasKey(L"release_notes") &&
-                                           data.Lookup(L"release_notes").ValueType() == JsonValueType::String)
-                    ? ToUtf8(data.GetNamedString(L"release_notes", L""))
-                    : std::string();
-
-                if (avail) {
-                    const auto snapshot = ToUtf8(data.Stringify());
-                    if (self->updateSnapshot_ != snapshot) {
-                        self->updateBannerDismissed_ = false;
-                        self->updateSnapshot_ = snapshot;
-                        self->preparedJobPath_.clear();
-                        self->preparedRunnerPath_.clear();
-                    }
-                    self->availableUpdateVersion_ = latest;
-                    self->availableUpdateNotes_ = notes;
-                    self->lastUpdateError_.clear();
-                    self->updateState_ = !self->preparedRunnerPath_.empty()
-                        ? UpdateState::ReadyToInstall
-                        : UpdateState::Available;
+        return [envStr, silentIfErrorOrUpToDate](MainWindow* self) {
+            if (self->explicitQuitRequested_ || self->updateInstallInFlight_.load()) {
+                return;
+            }
+            const bool en = (self->CurrentLang() == ::BusterVPN::AppLang::En);
+            JsonObject env;
+            if (!JsonObject::TryParse(ToHString(envStr), env) ||
+                !env.GetNamedBoolean(L"ok", false)) {
+                LogUpdateError(envStr);
+                if (!silentIfErrorOrUpToDate) {
+                    self->lastUpdateError_ = env && env.HasKey(L"error")
+                        ? ToUtf8(env.GetNamedString(L"error", L"Update check failed"))
+                        : envStr;
+                    self->updateState_ = UpdateState::Error;
                     self->RenderUpdateUiState();
-                } else {
-                    self->availableUpdateVersion_.clear();
-                    self->availableUpdateNotes_.clear();
-                    self->updateSnapshot_.clear();
+                }
+                return;
+            }
+
+            const auto data = env.GetNamedObject(L"data");
+            const bool avail = data.GetNamedBoolean(L"update_available", false);
+            const std::string latest = ToUtf8(data.GetNamedString(L"latest_version", ::BusterVPN::AppVersion));
+            const std::string notes = (data.HasKey(L"release_notes") &&
+                                       data.Lookup(L"release_notes").ValueType() == JsonValueType::String)
+                ? ToUtf8(data.GetNamedString(L"release_notes", L""))
+                : std::string();
+
+            if (avail) {
+                const auto snapshot = ToUtf8(data.Stringify());
+                if (self->updateSnapshot_ != snapshot) {
+                    self->updateBannerDismissed_ = false;
+                    self->updateSnapshot_ = snapshot;
                     self->preparedJobPath_.clear();
                     self->preparedRunnerPath_.clear();
-                    self->lastUpdateError_.clear();
-                    self->updateState_ = UpdateState::Idle;
-                    self->RenderUpdateUiState();
-                    if (!silentIfErrorOrUpToDate) {
-                        const auto installed = ToUtf8(data.GetNamedString(L"current_version", L"2.2"));
-                        self->UpdateStatusText().Text(ToHString(
-                            (en ? "Latest version installed (v" : "Установлена последняя версия (v") + installed + ")"
-                        ));
-                    }
+                }
+                self->availableUpdateVersion_ = latest;
+                self->availableUpdateNotes_ = notes;
+                self->lastUpdateError_.clear();
+                self->updateState_ = !self->preparedRunnerPath_.empty()
+                    ? UpdateState::ReadyToInstall
+                    : UpdateState::Available;
+                self->RenderUpdateUiState();
+            } else {
+                self->availableUpdateVersion_.clear();
+                self->availableUpdateNotes_.clear();
+                self->updateSnapshot_.clear();
+                self->preparedJobPath_.clear();
+                self->preparedRunnerPath_.clear();
+                self->lastUpdateError_.clear();
+                self->updateState_ = UpdateState::Idle;
+                self->RenderUpdateUiState();
+                if (!silentIfErrorOrUpToDate) {
+                    const auto installed = ToUtf8(data.GetNamedString(L"current_version", ::BusterVPN::AppVersion));
+                    self->UpdateStatusText().Text(ToHString(
+                        (en ? "Latest version installed (v" : "Установлена последняя версия (v") + installed + ")"
+                    ));
                 }
             }
-        });
-    }).detach();
+        };
+    }, &MainWindow::updateCheckInFlight_, [](MainWindow* self) {
+        self->lastUpdateError_ = ::BusterVPN::WideToUtf8(::BusterVPN::Localization::Strings(self->CurrentLang()).workerError);
+        self->updateState_ = UpdateState::Error;
+        self->RenderUpdateUiState();
+    });
 }
 
 void MainWindow::StartUpdateInstallPipeline() {
@@ -4682,12 +4981,11 @@ void MainWindow::StartUpdateInstallPipeline() {
 
     auto weak = get_weak();
     auto queue = DispatcherQueue();
-    std::thread([weak, queue, en, snapshot = updateSnapshot_, runner = preparedRunnerPath_,
+    RunWorker([weak, queue, en, snapshot = updateSnapshot_, runner = preparedRunnerPath_,
                  job = preparedJobPath_, service = preparedHasService_, active = IsTunnelBusy() || serviceKillSwitchActive_]() mutable {
         std::string error;
         bool launched = false;
         try {
-            winrt::init_apartment();
             if (runner.empty() || !std::filesystem::is_regular_file(::BusterVPN::Utf8ToWide(runner)) ||
                 !std::filesystem::is_regular_file(::BusterVPN::Utf8ToWide(job))) {
                 runner.clear();
@@ -4703,7 +5001,7 @@ void MainWindow::StartUpdateInstallPipeline() {
                 service = data.GetNamedBoolean(L"has_service");
             }
             queue.TryEnqueue([weak]() {
-                if (auto self = weak.get()) {
+                if (auto self = weak.get(); self && !self->explicitQuitRequested_) {
                     self->updateState_ = UpdateState::Installing;
                     self->RenderUpdateUiState();
                 }
@@ -4720,24 +5018,25 @@ void MainWindow::StartUpdateInstallPipeline() {
         }
         if (!launched && error.empty()) error = en ? "Update failed" : "Ошибка обновления";
         if (!launched) LogUpdateError(error);
-        queue.TryEnqueue([weak, runner, job, service, error]() {
-            if (auto self = weak.get()) {
-                if (error.empty()) {
-                    self->PerformExplicitQuit(true);
-                    return;
-                }
-                self->updateInstallInFlight_.store(false);
-                self->preparedRunnerPath_ = runner;
-                self->preparedJobPath_ = job;
-                self->preparedHasService_ = service;
-                self->updateState_ = runner.empty() ? UpdateState::Error : UpdateState::ReadyToInstall;
-                self->lastUpdateError_ = error;
-                self->RenderUpdateUiState();
-                self->ShowError(error);
-                self->PollServiceStatus();
+        return [runner, job, service, error](MainWindow* self) {
+            if (error.empty()) {
+                self->PerformExplicitQuit(true);
+                return;
             }
-        });
-    }).detach();
+            self->preparedRunnerPath_ = runner;
+            self->preparedJobPath_ = job;
+            self->preparedHasService_ = service;
+            self->updateState_ = runner.empty() ? UpdateState::Error : UpdateState::ReadyToInstall;
+            self->lastUpdateError_ = error;
+            self->RenderUpdateUiState();
+            self->ShowError(error);
+            self->PollServiceStatus();
+        };
+    }, &MainWindow::updateInstallInFlight_, [](MainWindow* self) {
+        self->lastUpdateError_ = ::BusterVPN::WideToUtf8(::BusterVPN::Localization::Strings(self->CurrentLang()).workerError);
+        self->updateState_ = UpdateState::Error;
+        self->RenderUpdateUiState();
+    });
 }
 
 bool MainWindow::StartInTray() {
@@ -4781,7 +5080,7 @@ void MainWindow::OnDownloadUpdateClicked(IInspectable const&, RoutedEventArgs co
 }
 
 void MainWindow::OnVerifyCoresClicked(IInspectable const&, RoutedEventArgs const&) {
-    RefreshServiceAndCoresAsync();
+    RefreshServiceAndCoresAsync(true);
 }
 
 void MainWindow::OnUpdateCoresClicked(IInspectable const&, RoutedEventArgs const&) {
@@ -4795,24 +5094,10 @@ void MainWindow::OnUpdateCoresClicked(IInspectable const&, RoutedEventArgs const
     UpdateCoresButton().IsEnabled(false);
     UpdateStatusText().Text(::BusterVPN::Localization::Strings(CurrentLang()).updatingCoresStatus);
     const std::string coresDir = ResolveCoresDirectory();
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, coresDir]() {
+    RunWorker([coresDir]() {
         std::string envStr;
         try {
-            winrt::init_apartment();
-            // The UI's last poll may predate a connection initiated from busterctl.
-            ::BusterVPN::PipeClient client;
-            const auto response = client.GetStatus();
-            bool idle = false;
-            if (response.ok()) {
-                const auto state = RequireServiceResult(response);
-                idle = EqualsIgnoreCase(ToUtf8(state.GetNamedString(L"status")), "disconnected") &&
-                    !state.GetNamedBoolean(L"kill_switch", false);
-            } else {
-                idle = ServiceAbsentOrStopped();
-            }
-            if (idle) envStr = ::BusterVPN::FfiBridge::UpdateCoresJson(coresDir);
+            if (CoreServiceIdle()) envStr = ::BusterVPN::FfiBridge::UpdateCoresJson(coresDir);
         } catch (const winrt::hresult_error& e) {
             LogUpdateError(ToUtf8(e.message()));
         } catch (const std::exception& e) {
@@ -4820,52 +5105,53 @@ void MainWindow::OnUpdateCoresClicked(IInspectable const&, RoutedEventArgs const
         } catch (...) {
             LogUpdateError("Core update worker failed");
         }
-        queue.TryEnqueue([weak, envStr]() {
-            if (auto self = weak.get()) {
-                self->coreUpdateInFlight_.store(false);
-                self->UpdateCoresButton().IsEnabled(true);
-                const bool en = (self->CurrentLang() == ::BusterVPN::AppLang::En);
-                if (envStr.empty()) {
-                    const std::string message = en ? "Could not confirm VPN is idle. Core update stopped."
-                        : "Не удалось подтвердить, что VPN отключён. Обновление ядер остановлено.";
-                    self->UpdateStatusText().Text(ToHString(message));
-                    self->ShowError(message);
-                    return;
-                }
-                JsonObject env;
-                if (JsonObject::TryParse(ToHString(envStr), env) &&
-                    env.GetNamedBoolean(L"ok", false)) {
-                    const auto data = env.GetNamedObject(L"data");
-                    const std::wstring msg = en
-                        ? (data.GetNamedBoolean(L"all_valid", false)
-                            ? L"All 5 core binaries and routing databases verified and up to date."
-                            : L"Some core binaries or routing databases are missing or failed verification.")
-                        : ::BusterVPN::Utf8ToWide(ToUtf8(data.GetNamedString(L"message", L"Ядра проверены и обновлены")));
-                    self->UpdateStatusText().Text(winrt::hstring(msg));
-                    self->ShowBannerToast(msg);
-                    if (data.HasKey(L"items") && data.Lookup(L"items").ValueType() == JsonValueType::Array) {
-                        const auto items = data.GetNamedArray(L"items");
-                        self->lastCoreItems_.clear();
-                        for (uint32_t i = 0; i < items.Size(); ++i) {
-                            const auto item = items.GetObjectAt(i);
-                            CoreItemSnapshot snap;
-                            snap.name = ToUtf8(item.GetNamedString(L"name", L""));
-                            snap.present = item.GetNamedBoolean(L"present", false);
-                            snap.hashMatches = item.GetNamedBoolean(L"hash_matches", false);
-                            self->lastCoreItems_.push_back(std::move(snap));
-                        }
-                        self->RenderCoresStatus();
-                    }
-                } else {
-                    const std::string err = env && env.HasKey(L"error")
-                        ? ToUtf8(env.GetNamedString(L"error", L"Core update failed"))
-                        : envStr;
-                    self->UpdateStatusText().Text(ToHString(err));
-                    self->ShowError(err);
-                }
+        return [envStr](MainWindow* self) {
+            self->UpdateCoresButton().IsEnabled(true);
+            self->LoadCapabilities();
+            const bool en = (self->CurrentLang() == ::BusterVPN::AppLang::En);
+            if (envStr.empty()) {
+                const std::string message = en ? "Could not confirm VPN is idle. Core update stopped."
+                    : "Не удалось подтвердить, что VPN отключён. Обновление ядер остановлено.";
+                self->UpdateStatusText().Text(ToHString(message));
+                self->ShowError(message);
+                return;
             }
-        });
-    }).detach();
+            JsonObject env;
+            if (JsonObject::TryParse(ToHString(envStr), env) &&
+                env.GetNamedBoolean(L"ok", false)) {
+                const auto data = env.GetNamedObject(L"data");
+                const std::wstring msg = en
+                    ? (data.GetNamedBoolean(L"all_valid", false)
+                        ? L"All core binaries and routing databases verified and up to date."
+                        : L"Some core binaries or routing databases are missing or failed verification.")
+                    : ::BusterVPN::Utf8ToWide(ToUtf8(data.GetNamedString(L"message", L"Ядра проверены и обновлены")));
+                self->UpdateStatusText().Text(winrt::hstring(msg));
+                self->ShowBannerToast(msg);
+                if (data.HasKey(L"items") && data.Lookup(L"items").ValueType() == JsonValueType::Array) {
+                    const auto items = data.GetNamedArray(L"items");
+                    self->lastCoreItems_.clear();
+                    for (uint32_t i = 0; i < items.Size(); ++i) {
+                        const auto item = items.GetObjectAt(i);
+                        CoreItemSnapshot snap;
+                        snap.name = ToUtf8(item.GetNamedString(L"name", L""));
+                        snap.present = item.GetNamedBoolean(L"present", false);
+                        snap.hashMatches = item.GetNamedBoolean(L"hash_matches", false);
+                        self->lastCoreItems_.push_back(std::move(snap));
+                    }
+                    self->RenderCoresStatus();
+                }
+            } else {
+                const std::string err = env && env.HasKey(L"error")
+                    ? ToUtf8(env.GetNamedString(L"error", L"Core update failed"))
+                    : envStr;
+                self->UpdateStatusText().Text(ToHString(err));
+                self->ShowError(err);
+            }
+        };
+    }, &MainWindow::coreUpdateInFlight_, [](MainWindow* self) {
+        self->UpdateCoresButton().IsEnabled(true);
+        self->UpdateStatusText().Text(::BusterVPN::Localization::Strings(self->CurrentLang()).workerError);
+    });
 }
 
 void MainWindow::OnCheckConflictsClicked(IInspectable const&, RoutedEventArgs const&) {
@@ -5085,6 +5371,7 @@ void MainWindow::PerformExplicitQuit(bool forUpdate) {
         return;
     }
     explicitQuitRequested_ = true;
+    if (subscriptionTimer_) subscriptionTimer_.Stop();
     if (statusTimer_) statusTimer_.Stop();
     if (easterEggResetTimer_) easterEggResetTimer_.Stop();
     if (toastHideTimer_) toastHideTimer_.Stop();
@@ -5094,12 +5381,15 @@ void MainWindow::PerformExplicitQuit(bool forUpdate) {
     if (ipRefreshTimer_) ipRefreshTimer_.Stop();
     if (startupUpdateTimer_) startupUpdateTimer_.Stop();
     StopRepeatingAnimations();
-    ponyCompanion_.Stop();
+    ponyCompanion_.Detach();
     if (auto* guard = App::GetSingleInstanceGuard()) {
         guard->StopActivationListener();
     }
     HideToTray();
-    if (forUpdate) {
+    // A window which has never had a tunnel or kill switch has no session to tear down.
+    // Avoid changing system proxy settings and invalidating another client's service session.
+    if (forUpdate || (statusKnown_ && !sessionObserved_ && !actionInFlight_.load() &&
+        EqualsIgnoreCase(currentStatus_, "disconnected"))) {
         backdropHelper_.Detach();
         trayAndHotkey_.Shutdown();
         Application::Current().Exit();
@@ -5561,36 +5851,33 @@ void MainWindow::LoadRunningProcessesAsync() {
     ProcessPickerStatusText().Visibility(Visibility::Visible);
     ProcessPickerListPanel().Children().Clear();
 
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue]() {
+    RunWorker([]() {
         const std::string envStr = ::BusterVPN::FfiBridge::ListRunningProcessesJson();
-        queue.TryEnqueue([weak, envStr]() {
-            if (auto self = weak.get()) {
-                self->processesLoading_.store(false);
-                self->runningProcesses_.clear();
-                JsonObject env;
-                if (JsonObject::TryParse(ToHString(envStr), env) &&
-                    env.GetNamedBoolean(L"ok", false) &&
-                    env.HasKey(L"data") &&
-                    env.Lookup(L"data").ValueType() == JsonValueType::Array) {
-                    const auto arr = env.GetNamedArray(L"data");
-                    for (uint32_t i = 0; i < arr.Size(); ++i) {
-                        if (arr.GetAt(i).ValueType() != JsonValueType::Object) continue;
-                        const auto obj = arr.GetObjectAt(i);
-                        RunningProcessEntry p;
-                        p.name = SafeJsonString(obj, L"name");
-                        p.exeName = SafeJsonString(obj, L"exe_name");
-                        p.path = SafeJsonString(obj, L"path");
-                        if (!p.exeName.empty()) {
-                            self->runningProcesses_.push_back(std::move(p));
-                        }
+        return [envStr](MainWindow* self) {
+            self->runningProcesses_.clear();
+            JsonObject env;
+            if (JsonObject::TryParse(ToHString(envStr), env) &&
+                env.GetNamedBoolean(L"ok", false) &&
+                env.HasKey(L"data") &&
+                env.Lookup(L"data").ValueType() == JsonValueType::Array) {
+                const auto arr = env.GetNamedArray(L"data");
+                for (uint32_t i = 0; i < arr.Size(); ++i) {
+                    if (arr.GetAt(i).ValueType() != JsonValueType::Object) continue;
+                    const auto obj = arr.GetObjectAt(i);
+                    RunningProcessEntry p;
+                    p.name = SafeJsonString(obj, L"name");
+                    p.exeName = SafeJsonString(obj, L"exe_name");
+                    p.path = SafeJsonString(obj, L"path");
+                    if (!p.exeName.empty()) {
+                        self->runningProcesses_.push_back(std::move(p));
                     }
                 }
-                self->RenderProcessPickerList();
             }
-        });
-    }).detach();
+            self->RenderProcessPickerList();
+        };
+    }, &MainWindow::processesLoading_, [](MainWindow* self) {
+        self->ProcessPickerStatusText().Text(::BusterVPN::Localization::Strings(self->CurrentLang()).workerError);
+    });
 }
 
 void MainWindow::RenderProcessPickerList() {
@@ -5771,7 +6058,11 @@ void MainWindow::OnAddCustomRuleClicked(IInspectable const&, RoutedEventArgs con
 }
 
 void MainWindow::OnRoutingReconnectClicked(IInspectable const&, RoutedEventArgs const&) {
-    if (coreUpdateInFlight_.load() || updateInstallInFlight_.load() || actionInFlight_.exchange(true)) {
+    if (savePending_ || presetPending_.load() || !statusKnown_ || lastSettingsJson_.empty() ||
+        coreVerificationInFlight_.load() || coreUpdateInFlight_.load() || updateInstallInFlight_.load() ||
+        EqualsIgnoreCase(currentStatus_, "connecting") || EqualsIgnoreCase(currentStatus_, "disconnecting") ||
+        actionInFlight_.exchange(true)) {
+        ShowBannerToast(::BusterVPN::Localization::Strings(CurrentLang()).waitOperation);
         return;
     }
     std::string targetId = selectedProfileId_;
@@ -5783,6 +6074,8 @@ void MainWindow::OnRoutingReconnectClicked(IInspectable const&, RoutedEventArgs 
         return;
     }
 
+    ++smartSeq_;
+    ++statusSeq_;
     const bool tunEnabled = TunToggle().IsOn();
     const bool sysProxy = ProxyToggle().IsOn();
     const bool killSwitch = KillSwitchToggle().IsOn();
@@ -5790,11 +6083,10 @@ void MainWindow::OnRoutingReconnectClicked(IInspectable const&, RoutedEventArgs 
     ApplyStatusToUi("connecting", activeProfileName_);
     ShowBannerToast(::BusterVPN::Localization::Strings(lang).reconnectingToast);
 
-    auto weak = get_weak();
-    auto queue = DispatcherQueue();
-    std::thread([weak, queue, targetId, tunEnabled, sysProxy, killSwitch, lang]() {
+    RunWorker([targetId, tunEnabled, sysProxy, killSwitch, lang]() {
         std::string errorMsg;
         uint16_t connectedPort = 0;
+        bool missingAds = false;
         ::BusterVPN::PipeClient client;
 
         client.DisconnectTunnel();
@@ -5815,6 +6107,7 @@ void MainWindow::OnRoutingReconnectClicked(IInspectable const&, RoutedEventArgs 
                 : buildJson;
         } else {
             const auto dataObj = buildObj.GetNamedObject(L"data");
+            missingAds = dataObj.GetNamedBoolean(L"adblock_ruleset_missing", false);
             const auto connectParams = dataObj.GetNamedObject(L"connect_params");
             const uint16_t httpPort = static_cast<uint16_t>(dataObj.GetNamedNumber(L"http_port", 0));
             const uint16_t socksPort = static_cast<uint16_t>(dataObj.GetNamedNumber(L"socks_port", 0));
@@ -5837,38 +6130,39 @@ void MainWindow::OnRoutingReconnectClicked(IInspectable const&, RoutedEventArgs 
             }
         }
 
-        queue.TryEnqueue([weak, errorMsg, connectedPort]() {
-            if (auto self = weak.get()) {
-                self->actionInFlight_.store(false);
-                self->activeHttpPort_ = connectedPort;
-                if (!errorMsg.empty()) {
-                    self->ShowError(errorMsg);
-                } else {
-                    self->ClearError();
-                    self->externalIp_.clear();
-                    self->externalCountry_.clear();
-                    self->externalCountryCode_.clear();
-                    self->externalIsp_.clear();
-                    self->hasLeakSnapshot_ = false;
-                    self->externalIpError_ = false;
-                    if (self->ipRefreshTimer_) {
-                        self->ipAutoRetryPending_ = true;
-                        self->ipRefreshTimer_.Stop();
-                        self->ipRefreshTimer_.Interval(std::chrono::milliseconds(1200));
-                        self->ipRefreshTimer_.Start();
-                        if (!self->windowHidden_ && !self->windowMinimized_) {
-                            ::BusterVPN::MotionHelper::StartSpin(self->IpRefreshIcon(), 720);
-                        }
-                        if (self->ExternalIpRefreshButton()) {
-                            self->ExternalIpRefreshButton().IsEnabled(false);
-                        }
+        return [missingAds, errorMsg, connectedPort](MainWindow* self) {
+            if (missingAds) self->ShowBannerToast(::BusterVPN::Localization::Strings(self->CurrentLang()).missingAds);
+            self->activeHttpPort_ = connectedPort;
+            if (!errorMsg.empty()) {
+                self->ShowError(errorMsg);
+            } else {
+                self->ClearError();
+                self->externalIp_.clear();
+                self->externalCountry_.clear();
+                self->externalCountryCode_.clear();
+                self->externalIsp_.clear();
+                self->hasLeakSnapshot_ = false;
+                self->externalIpError_ = false;
+                if (self->ipRefreshTimer_) {
+                    self->ipAutoRetryPending_ = true;
+                    self->ipRefreshTimer_.Stop();
+                    self->ipRefreshTimer_.Interval(std::chrono::milliseconds(1200));
+                    self->ipRefreshTimer_.Start();
+                    if (!self->windowHidden_ && !self->windowMinimized_) {
+                        ::BusterVPN::MotionHelper::StartSpin(self->IpRefreshIcon(), 720);
                     }
-                    self->RenderExternalIpBar();
+                    if (self->ExternalIpRefreshButton()) {
+                        self->ExternalIpRefreshButton().IsEnabled(false);
+                    }
                 }
-                self->PollServiceStatus();
+                self->RenderExternalIpBar();
             }
-        });
-    }).detach();
+            self->PollServiceStatus();
+        };
+    }, &MainWindow::actionInFlight_, [](MainWindow* self) {
+        self->PollServiceStatus();
+        self->ShowErrorW(::BusterVPN::Localization::Strings(self->CurrentLang()).workerError);
+    });
 }
 
 } // namespace winrt::BusterVPN::implementation

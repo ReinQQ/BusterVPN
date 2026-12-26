@@ -84,7 +84,7 @@ impl IpInfoService {
         let direct_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(1500))
             .timeout(Duration::from_millis(2500))
-            .user_agent("BusterVPN-Client/2.2")
+            .user_agent("BusterVPN-Client/2.3")
             .build()
             .unwrap_or_default();
 
@@ -97,7 +97,7 @@ impl IpInfoService {
             .connect_timeout(Duration::from_millis(1500))
             .timeout(Duration::from_millis(2500))
             .proxy(proxy)
-            .user_agent("BusterVPN-Client/2.2")
+            .user_agent("BusterVPN-Client/2.3")
             .build()
             .ok()
     }
@@ -261,16 +261,29 @@ impl IpInfoService {
     }
 
     async fn query_providers(client: &reqwest::Client) -> Result<IpInfo> {
-        if let Ok(info) = Self::query_ipapi(client).await {
+        // Keep the first valid IPv6 result until all IPv4 options on this same
+        // client (including the proxy, when connected) have been exhausted.
+        let mut ipv6 = None;
+        if let Some(info) = Self::prefer_ipv4(Self::query_ipapi(client).await, &mut ipv6) {
             return Ok(info);
         }
-
-        if let Ok(info) = Self::query_ipwhois(client).await {
+        if let Some(info) = Self::prefer_ipv4(Self::query_ipwhois(client).await, &mut ipv6) {
             return Ok(info);
         }
+        Self::prefer_ipv4(Self::query_ipify(client).await, &mut ipv6)
+            .or(ipv6)
+            .context("No valid public IP response")
+    }
 
-        debug!("Primary IP providers failed; falling back to api4.ipify.org");
-        Self::query_ipify(client).await
+    fn prefer_ipv4(result: Result<IpInfo>, ipv6: &mut Option<IpInfo>) -> Option<IpInfo> {
+        let info = result.ok()?;
+        match info.ip.parse::<IpAddr>().ok()? {
+            IpAddr::V4(_) => Some(info),
+            IpAddr::V6(_) => {
+                ipv6.get_or_insert(info);
+                None
+            }
+        }
     }
 
     async fn query_ipwhois(client: &reqwest::Client) -> Result<IpInfo> {
@@ -478,6 +491,20 @@ impl IpInfoService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefer_ipv4_without_losing_ipv6_fallback() {
+        let info = |ip: &str| Ok(IpInfo {
+            ip: ip.into(), country: None, country_code: None, city: None, isp: None, org: None,
+        });
+        let mut fallback = None;
+        assert!(IpInfoService::prefer_ipv4(info("bad"), &mut fallback).is_none());
+        assert!(fallback.is_none());
+        assert!(IpInfoService::prefer_ipv4(info("2001:db8::1"), &mut fallback).is_none());
+        let v4 = IpInfoService::prefer_ipv4(info("192.0.2.1"), &mut fallback);
+        assert_eq!(v4.unwrap().ip, "192.0.2.1");
+        assert_eq!(fallback.unwrap().ip, "2001:db8::1");
+    }
 
     #[test]
     fn test_stun_packet_creation_and_parsing() {

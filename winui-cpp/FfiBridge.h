@@ -48,6 +48,10 @@ private:
 
 class FfiBridge final {
 public:
+    static std::string TakeStorageWarningsJson();
+    static std::string ExportDiagnosticsZipJson(const char* pathUtf8);
+    static std::string RefreshDueSubscriptionsJson(bool forceAll);
+    static std::string GetFeatureCapabilitiesJson();
     static std::string LoadProfilesJson();
     static std::string SaveProfilesJson(const std::string& profilesJson);
     static std::string LoadSettingsJson();

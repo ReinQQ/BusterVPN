@@ -16,6 +16,8 @@ tracing.workspace = true
 winreg.workspace = true
 chrono.workspace = true
 sha2.workspace = true
+regex.workspace = true
+zip = { version = "9.6", default-features = false }
 
 windows = { workspace = true, features = [
     "Win32_Foundation",

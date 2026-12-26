@@ -1,17 +1,17 @@
 //! Subscription downloader, body decoder, and server profile extractor.
 
-use std::time::Duration;
-use base64::Engine;
-use reqwest::header::HeaderMap;
-use anyhow::{bail, Context, Result};
+pub use crate::models::decode_subscription_title;
 use crate::models::{
     ServerProfile, SubscriptionBodyFormat, SubscriptionDocument, SubscriptionUserInfo,
 };
-pub use crate::models::decode_subscription_title;
 use crate::parsing::{is_clash_yaml, parse_clash_profiles, parse_share_link};
+use anyhow::{bail, Context, Result};
+use base64::Engine;
+use reqwest::header::HeaderMap;
+use std::time::Duration;
 
-pub const APP_VERSION: &str = "2.2";
-pub const USER_AGENT: &str = "BusterVPN/2.2 (Windows NT 10.0; Win64; x64)";
+pub const APP_VERSION: &str = "2.3";
+pub const USER_AGENT: &str = "BusterVPN/2.3 (Windows NT 10.0; Win64; x64)";
 
 pub struct SubscriptionService {
     client: reqwest::Client,
@@ -26,7 +26,6 @@ impl Default for SubscriptionService {
 impl SubscriptionService {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
             .user_agent(USER_AGENT)
             .build()
             .unwrap_or_default();
@@ -39,22 +38,26 @@ impl SubscriptionService {
         let response = self
             .client
             .get(url)
+            .timeout(Duration::from_secs(20))
             .send()
             .await
-            .with_context(|| format!("Failed to connect to subscription URL: {}", url))?;
+            .map_err(reqwest::Error::without_url)
+            .context("Failed to connect to subscription server")?;
 
         let status = response.status();
         if !status.is_success() {
             bail!("Subscription server responded with HTTP status {}", status);
         }
 
-        let headers = response.headers().clone();
-        let user_info = extract_user_info(&headers);
-        let title = extract_title(&headers);
+        let headers = response.headers();
+        let user_info = extract_user_info(headers);
+        let title = extract_title(headers);
+        let profile_update_interval_hours = extract_interval(headers);
 
         let body_bytes = response
             .bytes()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("Failed to read subscription response body")?;
 
         let raw_text = String::from_utf8_lossy(&body_bytes);
@@ -113,8 +116,7 @@ impl SubscriptionService {
         };
 
         tracing::info!(
-            "Subscription fetched from {}: parsed {} profiles, {} warnings (format: {:?})",
-            url,
+            "Subscription fetched: parsed {} profiles, {} warnings (format: {:?})",
             profiles.len(),
             warnings.len(),
             format
@@ -126,6 +128,7 @@ impl SubscriptionService {
             title,
             profiles,
             user_info,
+            profile_update_interval_hours,
             warnings,
         })
     }
@@ -184,10 +187,21 @@ impl SubscriptionService {
     }
 }
 
+fn extract_interval(headers: &HeaderMap) -> Option<u32> {
+    headers
+        .get("profile-update-interval")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&value| value > 0)
+        .map(|value| value.min(168))
+}
+
 fn extract_user_info(headers: &HeaderMap) -> Option<SubscriptionUserInfo> {
     headers
-        .get("Subscription-Userinfo")
-        .or_else(|| headers.get("subscription-userinfo"))
+        .get("subscription-userinfo")
         .and_then(|val| val.to_str().ok())
         .and_then(SubscriptionUserInfo::parse)
 }
@@ -230,9 +244,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_case_headers_and_bounded_update_hours() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "SuBsCrIpTiOn-UsErInFo",
+            "DOWNLOAD=3; total=4".parse().unwrap(),
+        );
+        assert_eq!(extract_user_info(&headers).unwrap().remaining_bytes(), 1);
+        for (raw, expected) in [
+            (" 12 ", Some(12)),
+            ("0", None),
+            ("400", Some(168)),
+            ("9999999999999999", None),
+            ("x", None),
+        ] {
+            headers.insert("Profile-UPDATE-Interval", raw.parse().unwrap());
+            assert_eq!(extract_interval(&headers), expected);
+        }
+    }
+
+    #[test]
     fn test_app_version_and_user_agent() {
-        assert_eq!(APP_VERSION, "2.2");
-        assert!(USER_AGENT.contains("2.2"));
+        assert_eq!(APP_VERSION, "2.3");
+        assert!(USER_AGENT.contains("2.3"));
     }
 
     #[test]

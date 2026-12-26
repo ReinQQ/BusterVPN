@@ -99,6 +99,18 @@ void RunServerAndTest(
 
 void TestFfiBridgeStage2() {
     buster_free_string(nullptr);
+    const auto capabilities = BusterVPN::FfiBridge::GetFeatureCapabilitiesJson();
+    assert(capabilities.find("adblock_ruleset_present") != std::string::npos);
+    assert(capabilities.find("Quad9") != std::string::npos);
+    assert(BusterVPN::FfiBridge::TakeStorageWarningsJson() == "[]");
+    // Run storage operations only in the smoke harness's fresh sandbox.
+    if (GetEnvironmentVariableW(L"BUSTER_SMOKE_EMPTY_STORE", nullptr, 0) &&
+        GetEnvironmentVariableW(L"BUSTERVPN_DATA_DIR", nullptr, 0)) {
+        const auto refresh = BusterVPN::FfiBridge::RefreshDueSubscriptionsJson(false);
+        assert(refresh.find("\"checked\":0") != std::string::npos);
+        const auto diagnostics = BusterVPN::FfiBridge::ExportDiagnosticsZipJson(nullptr);
+        assert(diagnostics.find("\"ok\":true") != std::string::npos);
+    }
 
     BusterVPN::FfiString nullResp(buster_parse_share_link_json(nullptr));
     assert(nullResp);

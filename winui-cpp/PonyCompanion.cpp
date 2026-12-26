@@ -24,6 +24,8 @@ constexpr double kFallbackBoundsHeightDip = 592.0;
 constexpr double kMarginX = 16.0;
 constexpr double kTitleBarSafeTopY = 54.0;
 constexpr double kBottomMarginY = 26.0;
+// Only autonomous motion reserves the IP strip and the wrapped split-tunnel warning.
+constexpr double kWalkBottomInset = 156.0;
 
 // Motion tuning (DIP/sec, integrated cleanly with monotonic dt on 60-240 Hz monitors)
 constexpr double kWalkSpeedDipPerSec = 68.0;
@@ -405,7 +407,7 @@ void PonyCompanion::ApplyNormalizedSpriteSize(int pixelW, int pixelH) {
     if (!positionInitialized_) {
         positionInitialized_ = true;
         feetX_ = std::clamp(CanvasWidth() * 0.28, MinFeetX(), MaxFeetX());
-        feetY_ = MaxFeetY();
+        feetY_ = std::max(MinFeetY(), CanvasHeight() - kWalkBottomInset);
         targetX_ = feetX_;
         targetY_ = feetY_;
     }
@@ -789,6 +791,14 @@ void PonyCompanion::TriggerUnlockGreeting() {
     TriggerClickReaction();
 }
 
+void PonyCompanion::Detach() {
+    // Stop also runs on theme changes. Release the canvas only at window teardown,
+    // before XAML closes it and the destructors call Stop again.
+    Stop();
+    overlayCanvas_ = nullptr;
+    queue_ = nullptr;
+}
+
 void PonyCompanion::Stop() {
     UnhookRendering();
     if (behaviorTimer_) {
@@ -965,7 +975,7 @@ void PonyCompanion::PickNextWaypoint() {
     const double minX = MinFeetX();
     const double maxX = MaxFeetX();
     const double minY = MinFeetY();
-    const double maxY = MaxFeetY();
+    const double maxY = std::max(minY, CanvasHeight() - kWalkBottomInset);
 
     std::uniform_real_distribution<double> xDist(minX, maxX);
     std::uniform_real_distribution<double> yDist(minY, maxY);

@@ -89,6 +89,7 @@ public:
     void SetResizing(bool resizing);
     void TriggerUnlockGreeting();
     void Stop();
+    void Detach();
 
     [[nodiscard]] bool IsDragging() const { return isDragging_; }
     [[nodiscard]] bool IsPaused() const { return isPaused_; }

@@ -25,6 +25,8 @@ use buster_windows::{
     SessionJournal, TunBypassRoute,
 };
 
+mod traffic;
+
 #[derive(Default)]
 struct ServiceState {
     status: ConnectionStatus,
@@ -40,6 +42,7 @@ struct ServiceState {
     auto_connect_on_boot: bool,
     last_connect_params: Option<ConnectTunnelParams>,
     session_id: u64,
+    traffic: traffic::SessionTraffic,
     cancel: Option<watch::Sender<()>>,
 }
 
@@ -65,12 +68,14 @@ impl ServiceState {
             .checked_add(1)
             .context("Session ID exhausted")?;
         let (tx, rx) = watch::channel(());
+        self.traffic = Default::default();
         self.cancel = Some(tx);
         Ok((self.session_id, rx))
     }
 
     fn cancel_session(&mut self) {
         // Dropping the sole sender wakes all subscribers, including late waiters.
+        self.traffic = Default::default();
         self.cancel.take();
     }
 
@@ -204,6 +209,7 @@ impl ServiceContext {
         let mut st = self.state.lock().await;
         st.status = ConnectionStatus::Connected;
         st.connected_at = Some(Utc::now());
+        st.traffic.connect(std::time::Instant::now());
         st.tun_enabled = params.tun_enabled;
         st.kill_switch_enabled = params.kill_switch;
         st.http_port = params.http_port;
@@ -274,17 +280,11 @@ impl ServiceContext {
             s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
         };
 
-        // 3. Synchronize runtime assets into C:\ProgramData\BusterVPN\runtime
+        // 3. Synchronize runtime assets into the service runtime directory
         let mut extra_search_dirs = Vec::new();
         if let Some(ref dir) = params.cores_dir {
             extra_search_dirs.push(PathBuf::from(dir));
         }
-        if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-            extra_search_dirs.push(exe_dir);
-        }
-        extra_search_dirs.push(PathBuf::from(r"C:\Program Files\BusterVPN\cores"));
-        extra_search_dirs.push(PathBuf::from(r"C:\BUSTERVPN\antivpnv2\cores"));
-        extra_search_dirs.push(PathBuf::from(r"C:\BUSTERVPN\cores"));
 
         let sync_dir = runtime_dir.clone();
         tokio::task::spawn_blocking(move || sync_runtime_assets(&sync_dir, &extra_search_dirs))
@@ -426,6 +426,9 @@ impl ServiceContext {
         session_id: u64,
         mut cancel: watch::Receiver<()>,
     ) {
+        if params.tun_enabled {
+            tokio::spawn(traffic::sample_session(self.state.clone(), session_id, cancel.clone()));
+        }
         if params.tun_enabled && !params.dns_servers.is_empty() {
             let dns_list = params.dns_servers.clone();
             let ctx = self.clone();
@@ -670,6 +673,12 @@ impl ServiceContext {
                     kill_switch: st.kill_switch_enabled,
                     auto_connect_on_boot: st.auto_connect_on_boot,
                     http_port: st.http_port,
+                    rx_bytes: st.traffic.rx_bytes,
+                    tx_bytes: st.traffic.tx_bytes,
+                    rx_bytes_per_sec: st.traffic.rx_rate,
+                    tx_bytes_per_sec: st.traffic.tx_rate,
+                    connected_duration_secs: st.traffic.duration(std::time::Instant::now()),
+                    telemetry_available: st.traffic.available(),
                 };
                 IpcResponse {
                     id: req.id,
@@ -912,14 +921,6 @@ async fn handle_client_connection(server: NamedPipeServer, ctx: ServiceContext) 
     }
 }
 
-fn program_data_path() -> PathBuf {
-    if let Ok(pd) = std::env::var("ProgramData") {
-        PathBuf::from(pd).join("BusterVPN")
-    } else {
-        PathBuf::from(r"C:\ProgramData\BusterVPN")
-    }
-}
-
 async fn async_main(
     stop: watch::Sender<bool>,
     is_console: bool,
@@ -944,7 +945,7 @@ async fn async_main(
         });
     }
 
-    let base_dir = program_data_path();
+    let base_dir = buster_core::assets::service_data_dir();
     tokio::fs::create_dir_all(&base_dir).await?;
 
     let mut ctx = ServiceContext::new(base_dir);
@@ -976,7 +977,7 @@ fn main() -> Result<()> {
             .init();
         Some(guard)
     } else {
-        let log_dir = program_data_path().join("logs");
+        let log_dir = buster_core::assets::service_data_dir().join("logs");
         let _ = std::fs::create_dir_all(&log_dir);
         let file_appender = tracing_appender::rolling::daily(&log_dir, "service.log");
         let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
@@ -1202,3 +1203,6 @@ mod tests {
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod pipe_tests;

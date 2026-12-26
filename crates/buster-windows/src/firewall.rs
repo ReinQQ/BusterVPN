@@ -683,22 +683,15 @@ struct ComGuard {
 impl ComGuard {
     fn new() -> Result<Self, WindowsError> {
         // SAFETY: COM is initialized on the calling thread and balanced in Drop on success.
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            if hr == S_OK || hr == S_FALSE {
-                Ok(Self {
-                    should_uninit: true,
-                })
-            } else if hr == RPC_E_CHANGED_MODE {
-                // Thread is already initialized as STA (e.g., Tauri/WebView2 thread);
-                // COM calls work on this thread and must NOT be balanced with CoUninitialize().
-                Ok(Self {
-                    should_uninit: false,
-                })
-            } else {
-                let err = windows::core::Error::from(hr);
-                Err(diagnose_firewall_error("CoInitializeEx(COINIT_MULTITHREADED)", &err))
-            }
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self { should_uninit: true })
+        } else if hr == RPC_E_CHANGED_MODE {
+            // A WinUI 3 STA already owns COM initialization on this thread.
+            Ok(Self { should_uninit: false })
+        } else {
+            let err = windows::core::Error::from(hr);
+            Err(diagnose_firewall_error("CoInitializeEx(COINIT_MULTITHREADED)", &err))
         }
     }
 }

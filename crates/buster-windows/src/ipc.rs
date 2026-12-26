@@ -210,6 +210,18 @@ pub struct ServiceStatusReport {
     pub auto_connect_on_boot: bool,
     #[serde(default)]
     pub http_port: Option<u16>,
+    #[serde(default)]
+    pub rx_bytes: u64,
+    #[serde(default)]
+    pub tx_bytes: u64,
+    #[serde(default)]
+    pub rx_bytes_per_sec: u64,
+    #[serde(default)]
+    pub tx_bytes_per_sec: u64,
+    #[serde(default)]
+    pub connected_duration_secs: u64,
+    #[serde(default)]
+    pub telemetry_available: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -239,10 +251,15 @@ impl BusterServiceClient {
 
     /// Sends an IPC request over the named pipe and awaits the response.
     pub async fn send_request(method: &str, params: Option<Value>) -> Result<Value> {
+        Self::send_request_to(PIPE_NAME, method, params).await
+    }
+
+    /// Same transport for isolated local pipe instances.
+    pub async fn send_request_to(pipe: &str, method: &str, params: Option<Value>) -> Result<Value> {
         let mut client_opt = None;
         let mut last_err = None;
         for _ in 0..15 {
-            match ClientOptions::new().open(PIPE_NAME) {
+            match ClientOptions::new().open(pipe) {
                 Ok(c) => {
                     client_opt = Some(c);
                     break;
@@ -267,6 +284,9 @@ impl BusterServiceClient {
         };
 
         let mut req_str = serde_json::to_string(&req)?;
+        if req_str.len() > MAX_IPC_RECORD_BYTES {
+            bail!("IPC request exceeds maximum size of {} bytes", MAX_IPC_RECORD_BYTES);
+        }
         req_str.push('\n');
 
         tokio::time::timeout(Duration::from_secs(4), writer.write_all(req_str.as_bytes()))
@@ -492,6 +512,17 @@ impl WindowsServiceManager {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn legacy_status_defaults_to_unavailable_telemetry() {
+        let report: ServiceStatusReport = serde_json::from_value(serde_json::json!({
+            "status":"connected","active_profile":"test","connected_at":null,"core_pid":null,
+            "tun_enabled":true,"kill_switch":false,"auto_connect_on_boot":false
+        })).unwrap();
+        assert!(!report.telemetry_available);
+        assert_eq!([report.rx_bytes, report.tx_bytes, report.rx_bytes_per_sec,
+                    report.tx_bytes_per_sec, report.connected_duration_secs], [0; 5]);
+    }
 
     #[tokio::test]
     async fn test_read_bounded_line_limits_and_framing() {

@@ -29,6 +29,7 @@ use buster_core::search::{
 };
 use buster_core::services::updater::{extract_update_zip, generate_transition_update_bat};
 use buster_core::services::{IpInfoService, LatencyService, SubscriptionService, UpdaterService};
+use buster_core::{assets::ADBLOCK_SRS, config::resolve_dns, models::DnsPreset};
 use buster_windows::ipc::ConnectTunnelParams;
 use buster_windows::proxy::SystemProxySettings;
 use buster_windows::{
@@ -70,25 +71,6 @@ fn data_dir() -> PathBuf {
     }
 }
 
-fn default_cores_search_dirs(data_root: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            dirs.push(parent.join("cores"));
-            for ancestor in parent.ancestors().take(4) {
-                let candidate = ancestor.join("cores");
-                if candidate.is_dir() {
-                    dirs.push(candidate);
-                }
-            }
-        }
-    }
-    dirs.push(data_root.join("cores"));
-    dirs.push(PathBuf::from(r"C:\Program Files\BusterVPN\cores"));
-    dirs.push(PathBuf::from(r"C:\BUSTERVPN\antivpnv2\cores"));
-    dirs
-}
-
 fn to_c_string(payload: Value) -> *mut c_char {
     let serialized = serde_json::to_string(&payload)
         .unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"serialization failed: {}"}}"#, e));
@@ -103,9 +85,13 @@ fn ffi_json_call<F>(f: F) -> *mut c_char
 where
     F: FnOnce() -> Result<Value, String>,
 {
+    ffi_payload(|| f().map(|data| json!({ "ok": true, "data": data })))
+}
+
+fn ffi_payload(f: impl FnOnce() -> Result<Value, String>) -> *mut c_char {
     std::panic::catch_unwind(AssertUnwindSafe(|| {
         let payload = match f() {
-            Ok(data) => json!({ "ok": true, "data": data }),
+            Ok(data) => data,
             Err(err) => json!({ "ok": false, "error": err }),
         };
         to_c_string(payload)
@@ -235,6 +221,7 @@ pub extern "C" fn buster_save_settings_json(
         let current = rt.block_on(store.load()).map_err(|e| format!("{:#}", e))?;
 
         validate_network_mode_change(&current, &next, tunnel_busy)?;
+        resolve_dns(next.dns_preset, &next.custom_dns_servers)?;
 
         rt.block_on(store.save(&next))
             .map_err(|e| format!("{:#}", e))?;
@@ -285,6 +272,7 @@ pub extern "C" fn buster_build_connect_params_json(
                 .map_err(|e| format!("{:#}", e))?
         };
 
+        let dns = resolve_dns(settings.dns_preset, &settings.custom_dns_servers)?;
         let trimmed = requested_id.trim();
         let profile = if trimmed.is_empty() {
             if let Some(fav) = profiles.iter().find(|p| p.is_favorite) {
@@ -327,7 +315,7 @@ pub extern "C" fn buster_build_connect_params_json(
             .to_string();
 
         let runtime_dir = root_dir.join("runtime");
-        let search_dirs = default_cores_search_dirs(&root_dir);
+        let search_dirs = [root_dir.join("cores")];
         let runtime_dir_bg = runtime_dir.clone();
         let host_bg = server_host.clone();
         let (ports, server_ips) = rt
@@ -358,7 +346,9 @@ pub extern "C" fn buster_build_connect_params_json(
         sb_params.routing_rules = &settings.routing_rules;
         sb_params.working_dir = Some(&runtime_dir);
         sb_params.split_tunneling = Some(settings.split_tunneling.clone());
-        sb_params.dns_servers = None;
+        sb_params.dns_preset = settings.dns_preset;
+        sb_params.dns_servers = Some(settings.custom_dns_servers);
+        sb_params.adblock_enabled = settings.adblock_enabled;
         sb_params.resolved_server_ips = Some(server_ips.clone());
 
         let mut sidecar_config: Option<String> = None;
@@ -405,7 +395,7 @@ pub extern "C" fn buster_build_connect_params_json(
             core_args: vec!["run".to_string(), "-c".to_string(), abs_config_str],
             server_host,
             server_ips,
-            dns_servers: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+            dns_servers: dns.adapter,
             kill_switch,
             tun_enabled: routing_mode.has_tun(),
             cores_dir: Some(runtime_dir.to_string_lossy().to_string()),
@@ -416,6 +406,7 @@ pub extern "C" fn buster_build_connect_params_json(
         };
 
         Ok(json!({
+            "adblock_ruleset_missing": settings.adblock_enabled && !runtime_dir.join(ADBLOCK_SRS).is_file(),
             "connect_params": connect_params,
             "http_port": ports.http_port,
             "socks_port": ports.socks_port,
@@ -511,7 +502,7 @@ pub extern "C" fn buster_verify_cores_json(cores_dir: *const c_char) -> *mut c_c
         let updater = UpdaterService::new();
         let root_dir = data_dir();
         let runtime_dir = root_dir.join("runtime");
-        let search_dirs = default_cores_search_dirs(&root_dir);
+        let search_dirs = [root_dir.join("cores")];
         let runtime_dir_sync = runtime_dir.clone();
         // Only fill missing runtime assets without clobbering already-updated runtime files.
         rt.block_on(rt.spawn_blocking(move || {
@@ -818,7 +809,8 @@ pub extern "C" fn buster_prepare_transition_update_json(
 fn default_sub_title_from_url(url: &str) -> String {
     url.split("://")
         .nth(1)
-        .and_then(|rest| rest.split('/').next())
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .and_then(|authority| authority.rsplit('@').next())
         .map(str::trim)
         .filter(|host| !host.is_empty())
         .unwrap_or("Подписка")
@@ -977,7 +969,9 @@ pub extern "C" fn buster_load_subscriptions_json() -> *mut c_char {
             .map_err(|_| "subscriptions lock poisoned".to_string())?;
         let store = SubscriptionStore::new(data_dir().join("subscriptions.dat"));
         let subs = rt.block_on(store.load()).map_err(|e| format!("{:#}", e))?;
-        serde_json::to_value(subs).map_err(|e| e.to_string())
+        Ok(Value::Array(
+            subs.iter().map(subscription_summary).collect(),
+        ))
     })
 }
 
@@ -1024,6 +1018,7 @@ pub extern "C" fn buster_add_subscription_json(
 
         let mut record = SubscriptionRecord::new(trimmed_url, resolved_title);
         record.user_info = doc.user_info;
+        record.profile_update_interval_hours = doc.profile_update_interval_hours;
 
         let mut new_profiles: Vec<ServerProfile> = doc
             .profiles
@@ -1056,128 +1051,125 @@ pub extern "C" fn buster_add_subscription_json(
             .map_err(|e| format!("{:#}", e))?;
 
         subs.push(record.clone());
-        profiles.extend(new_profiles.clone());
+        let imported = record.node_count;
+        profiles.extend(new_profiles);
 
-        rt.block_on(prof_store.save(&profiles))
-            .map_err(|e| format!("{:#}", e))?;
-        rt.block_on(sub_store.save(&subs))
-            .map_err(|e| format!("{:#}", e))?;
+        rt.block_on(buster_windows::save_profiles_and_subscriptions(
+            &root_dir, &profiles, &subs,
+        ))
+        .map_err(|e| format!("{:#}", e))?;
 
         Ok(json!({
-            "subscription": record,
-            "imported": new_profiles.len(),
+            "subscription": subscription_summary(&record),
+            "imported": imported,
             "warnings": doc.warnings,
         }))
     })
 }
 
+// Keep derived counters out of the DPAPI payload. Expiry is evaluated at read time.
+fn subscription_summary(record: &SubscriptionRecord) -> Value {
+    let mut value = json!(record);
+    let info = record.user_info.as_ref();
+    value["upload_bytes"] = json!(info.map(|i| i.uploaded_bytes));
+    value["download_bytes"] = json!(info.map(|i| i.downloaded_bytes));
+    value["total_bytes"] = json!(info.map(|i| i.total_bytes));
+    value["expire_unix"] = json!(info.and_then(|i| i.expire_unix()));
+    value["remaining_bytes"] = json!(info.map(|i| i.remaining_bytes()));
+    value["is_expired"] = json!(info.is_some_and(|i| i.is_expired(Utc::now())));
+    value
+}
+
+fn subscription_snapshot(rt: &Runtime, root: &Path) -> Result<Vec<SubscriptionRecord>, String> {
+    let _guard = SUBSCRIPTIONS_LOCK.lock().map_err(|e| e.to_string())?;
+    rt.block_on(SubscriptionStore::new(root.join("subscriptions.dat")).load())
+        .map_err(|e| format!("{e:#}"))
+}
+
+fn refresh_subscription(
+    rt: &Runtime,
+    root: &Path,
+    service: &SubscriptionService,
+    original: &SubscriptionRecord,
+) -> Result<Value, String> {
+    let fetched = rt
+        .block_on(service.fetch(&original.url))
+        .map_err(|e| format!("Ошибка обновления подписки: {e:#}"))
+        .and_then(|mut doc| {
+            doc.profiles.retain(|p| p.validate().is_ok());
+            if doc.profiles.is_empty() {
+                return Err("Подписка не содержит поддерживаемых серверов".into());
+            }
+            Ok(doc)
+        });
+    // The network request can outlive a deletion or a newer manual refresh.
+    let _sub_guard = SUBSCRIPTIONS_LOCK.lock().map_err(|e| e.to_string())?;
+    let sub_store = SubscriptionStore::new(root.join("subscriptions.dat"));
+    let mut subs = rt
+        .block_on(sub_store.load())
+        .map_err(|e| format!("{e:#}"))?;
+    let rec = subs
+        .iter_mut()
+        .find(|r| r.id == original.id)
+        .ok_or("Подписка была удалена")?;
+    if rec.url != original.url || rec.updated_at_utc != original.updated_at_utc {
+        return Err("Подписка изменилась во время загрузки".into());
+    }
+    let mut doc = match fetched {
+        Ok(doc) => doc,
+        Err(message) => {
+            rec.last_error = Some(message.clone());
+            rec.updated_at_utc = Utc::now();
+            rt.block_on(sub_store.save(&subs))
+                .map_err(|e| format!("{message}: {e:#}"))?;
+            return Err(message);
+        }
+    };
+    let _prof_guard = PROFILES_LOCK.lock().map_err(|e| e.to_string())?;
+    let store = ProfileStore::new(root.join("profiles.dat"));
+    let mut profiles = rt.block_on(store.load()).map_err(|e| format!("{e:#}"))?;
+    let mut previous: HashMap<_, _> = profiles
+        .iter()
+        .filter(|p| p.subscription_id == Some(rec.id))
+        .filter_map(|p| p.raw_link.as_deref().map(|link| (link, p)))
+        .collect();
+    for p in &mut doc.profiles {
+        p.subscription_id = Some(rec.id);
+        p.group = rec.title.clone();
+        if let Some(old) = p.raw_link.as_deref().and_then(|link| previous.remove(link)) {
+            p.id = old.id;
+            p.is_favorite = old.is_favorite;
+            p.last_latency_ms = old.last_latency_ms;
+            p.last_latency_at_utc = old.last_latency_at_utc;
+            p.created_at_utc = old.created_at_utc;
+        }
+    }
+    profiles.retain(|p| p.subscription_id != Some(rec.id));
+    rec.node_count = doc.profiles.len();
+    profiles.extend(doc.profiles);
+    rec.user_info = doc.user_info;
+    rec.profile_update_interval_hours = doc.profile_update_interval_hours;
+    rec.updated_at_utc = Utc::now();
+    rec.last_error = None;
+    let response = json!({"subscription":subscription_summary(rec),"imported":rec.node_count,"warnings":doc.warnings});
+    rt.block_on(buster_windows::save_profiles_and_subscriptions(
+        root, &profiles, &subs,
+    ))
+    .map_err(|e| format!("{e:#}"))?;
+    Ok(response)
+}
+
 #[no_mangle]
 pub extern "C" fn buster_update_subscription_json(sub_id: *const c_char) -> *mut c_char {
     ffi_json_call(|| {
-        let target_uuid = parse_uuid_param(sub_id, "sub_id")?;
+        let target = parse_uuid_param(sub_id, "sub_id")?;
         let rt = runtime()?;
-        let root_dir = data_dir();
-        let sub_store = SubscriptionStore::new(root_dir.join("subscriptions.dat"));
-
-        let sub_url = {
-            let _sub_guard = SUBSCRIPTIONS_LOCK
-                .lock()
-                .map_err(|_| "subscriptions lock poisoned".to_string())?;
-            let subs = rt
-                .block_on(sub_store.load())
-                .map_err(|e| format!("{:#}", e))?;
-            subs.into_iter()
-                .find(|s| s.id == target_uuid)
-                .map(|s| s.url)
-                .ok_or_else(|| format!("Подписка '{}' не найдена", target_uuid))?
-        };
-
-        let sub_svc = SubscriptionService::new();
-        let fetch_res = rt.block_on(sub_svc.fetch(&sub_url));
-
-        match fetch_res {
-            Err(e) => {
-                let err_msg = format!("Ошибка обновления подписки: {:#}", e);
-                let _sub_guard = SUBSCRIPTIONS_LOCK
-                    .lock()
-                    .map_err(|_| "subscriptions lock poisoned".to_string())?;
-                if let Ok(mut subs) = rt.block_on(sub_store.load()) {
-                    if let Some(rec) = subs.iter_mut().find(|s| s.id == target_uuid) {
-                        rec.last_error = Some(err_msg.clone());
-                        rec.updated_at_utc = Utc::now();
-                        let _ = rt.block_on(sub_store.save(&subs));
-                    }
-                }
-                Err(err_msg)
-            }
-            Ok(doc) => {
-                let _sub_guard = SUBSCRIPTIONS_LOCK
-                    .lock()
-                    .map_err(|_| "subscriptions lock poisoned".to_string())?;
-                let _prof_guard = PROFILES_LOCK
-                    .lock()
-                    .map_err(|_| "profiles lock poisoned".to_string())?;
-
-                let prof_store = ProfileStore::new(root_dir.join("profiles.dat"));
-                let mut subs = rt
-                    .block_on(sub_store.load())
-                    .map_err(|e| format!("{:#}", e))?;
-                let mut profiles = rt
-                    .block_on(prof_store.load())
-                    .map_err(|e| format!("{:#}", e))?;
-
-                let rec = subs
-                    .iter_mut()
-                    .find(|s| s.id == target_uuid)
-                    .ok_or_else(|| format!("Подписка '{}' была удалена", target_uuid))?;
-
-                let mut prev_state: HashMap<String, (bool, Option<i64>)> = HashMap::new();
-                for old in profiles
-                    .iter()
-                    .filter(|p| p.subscription_id == Some(target_uuid))
-                {
-                    if let Some(raw) = old.raw_link.as_ref() {
-                        prev_state.insert(raw.clone(), (old.is_favorite, old.last_latency_ms));
-                    }
-                }
-
-                let mut new_profiles: Vec<ServerProfile> = doc
-                    .profiles
-                    .into_iter()
-                    .filter(|p| p.validate().is_ok())
-                    .collect();
-                for p in &mut new_profiles {
-                    p.subscription_id = Some(target_uuid);
-                    p.group = rec.title.clone();
-                    if let Some(raw) = p.raw_link.as_ref() {
-                        if let Some((fav, lat)) = prev_state.get(raw) {
-                            p.is_favorite = *fav;
-                            p.last_latency_ms = *lat;
-                        }
-                    }
-                }
-
-                profiles.retain(|p| p.subscription_id != Some(target_uuid));
-                profiles.extend(new_profiles.clone());
-
-                rec.node_count = new_profiles.len();
-                rec.user_info = doc.user_info;
-                rec.updated_at_utc = Utc::now();
-                rec.last_error = None;
-                let updated_rec = rec.clone();
-
-                rt.block_on(prof_store.save(&profiles))
-                    .map_err(|e| format!("{:#}", e))?;
-                rt.block_on(sub_store.save(&subs))
-                    .map_err(|e| format!("{:#}", e))?;
-
-                Ok(json!({
-                    "subscription": updated_rec,
-                    "imported": new_profiles.len(),
-                    "warnings": doc.warnings,
-                }))
-            }
-        }
+        let root = data_dir();
+        let record = subscription_snapshot(rt, &root)?
+            .into_iter()
+            .find(|r| r.id == target)
+            .ok_or_else(|| format!("Подписка '{target}' не найдена"))?;
+        refresh_subscription(rt, &root, &SubscriptionService::new(), &record)
     })
 }
 
@@ -1213,10 +1205,10 @@ pub extern "C" fn buster_delete_subscription_json(sub_id: *const c_char) -> *mut
         profiles.retain(|p| p.subscription_id != Some(target_uuid));
         let removed_profiles = before_profiles.saturating_sub(profiles.len());
 
-        rt.block_on(prof_store.save(&profiles))
-            .map_err(|e| format!("{:#}", e))?;
-        rt.block_on(sub_store.save(&subs))
-            .map_err(|e| format!("{:#}", e))?;
+        rt.block_on(buster_windows::save_profiles_and_subscriptions(
+            &root_dir, &profiles, &subs,
+        ))
+        .map_err(|e| format!("{:#}", e))?;
 
         Ok(json!({
             "deleted": true,
@@ -1253,6 +1245,93 @@ pub extern "C" fn buster_list_running_processes_json() -> *mut c_char {
             .collect();
 
         Ok(Value::Array(items))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn buster_take_storage_warnings_json() -> *mut c_char {
+    ffi_payload(|| {
+        serde_json::to_value(buster_windows::take_storage_warnings()).map_err(|e| e.to_string())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn buster_export_diagnostics_zip_json(
+    output_path_or_null: *const c_char,
+) -> *mut c_char {
+    ffi_payload(|| {
+        let output = if output_path_or_null.is_null() {
+            None
+        } else {
+            Some(PathBuf::from(read_c_str(
+                output_path_or_null,
+                "output_path_or_null",
+            )?))
+        };
+        let rt = runtime()?;
+        let bundle = rt
+            .block_on(rt.spawn_blocking(move || {
+                buster_windows::export_diagnostics_zip(rt.handle(), &data_dir(), output.as_deref())
+            }))
+            .map_err(|e| format!("Diagnostics worker failed: {e}"))?
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(json!({
+            "ok": true, "path": bundle.path,
+            "included": bundle.included, "missing": bundle.missing
+        }))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn buster_refresh_due_subscriptions_json(force_all: bool) -> *mut c_char {
+    ffi_payload(|| {
+        let rt = runtime()?;
+        let root = data_dir();
+        let settings = {
+            let _guard = SETTINGS_LOCK.lock().map_err(|e| e.to_string())?;
+            rt.block_on(SettingsStore::new(root.join("settings.json")).load())
+                .map_err(|e| format!("{e:#}"))?
+        };
+        let subscriptions = subscription_snapshot(rt, &root)?;
+        let checked = subscriptions.len();
+        let now = Utc::now();
+        let mut updated = 0usize;
+        let mut failed = Vec::new();
+        let mut service = None;
+        for sub in subscriptions
+            .iter()
+            .filter(|sub| sub.is_due(&settings, now, force_all))
+        {
+            match refresh_subscription(
+                rt,
+                &root,
+                service.get_or_insert_with(SubscriptionService::new),
+                sub,
+            ) {
+                Ok(_) => updated += 1,
+                Err(error) => failed.push(json!({"id":sub.id,"name":sub.title,"error":error})),
+            }
+        }
+        Ok(
+            json!({"ok":true,"checked":checked,"updated":updated,"skipped":checked-updated-failed.len(),"failed":failed}),
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn buster_get_feature_capabilities_json() -> *mut c_char {
+    ffi_payload(|| {
+        let rt = runtime()?;
+        let present = rt
+            .block_on(rt.spawn_blocking(|| {
+                let root = data_dir();
+                buster_core::assets::cores_search_dirs()
+                    .into_iter()
+                    .chain([root.join("cores"), root.join("runtime")])
+                    .any(|dir| dir.join(ADBLOCK_SRS).is_file())
+            }))
+            .map_err(|e| e.to_string())?;
+        Ok(json!({"adblock_ruleset_present":present,"dns_presets":DnsPreset::ALL}))
     })
 }
 
@@ -1592,6 +1671,240 @@ mod tests {
     }
 
     #[test]
+    fn refresh_tick_is_opt_in_atomic_and_does_not_resurrect_deleted_records() {
+        use std::io::{BufRead, BufReader, Write};
+        let _guard = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let old = std::env::var_os("BUSTERVPN_DATA_DIR");
+        std::env::set_var("BUSTERVPN_DATA_DIR", &root);
+        let rt = runtime().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sub = SubscriptionRecord::new(
+            format!("http://{}/test", listener.local_addr().unwrap()),
+            "Sample".into(),
+        );
+        sub.updated_at_utc -= chrono::Duration::hours(3);
+        sub.profile_update_interval_hours = Some(2);
+        let id = sub.id;
+        let mut bad = SubscriptionRecord::new("invalid://secret".into(), "Other".into());
+        bad.auto_update = false;
+        rt.block_on(buster_windows::save_profiles_and_subscriptions(
+            &root,
+            &[],
+            &[sub, bad],
+        ))
+        .unwrap();
+        let tick = |force| take_ffi_json(buster_refresh_due_subscriptions_json(force));
+        assert_eq!(
+            tick(false),
+            json!({"ok":true,"checked":2,"updated":0,"skipped":2,"failed":[]})
+        );
+        let settings = AppSettings {
+            auto_update_subscriptions: true,
+            ..AppSettings::default()
+        };
+        rt.block_on(SettingsStore::new(root.join("settings.json")).save(&settings))
+            .unwrap();
+
+        // On the second request delete the subscription while the response is pending.
+        listener.set_nonblocking(true).unwrap();
+        let responder = std::thread::spawn(move || {
+            for delete in [false, true] {
+                let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(e) => panic!("missing loopback request: {e}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                for line in BufReader::new(&socket).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                assert!(SUBSCRIPTIONS_LOCK.try_lock().is_ok());
+                assert!(PROFILES_LOCK.try_lock().is_ok());
+                assert!(SETTINGS_LOCK.try_lock().is_ok());
+                if delete {
+                    let uuid = CString::new(id.to_string()).unwrap();
+                    assert_eq!(
+                        take_ffi_json(buster_delete_subscription_json(uuid.as_ptr()))["ok"],
+                        true
+                    );
+                }
+                let body = "hy2://pass@203.0.113.11:443#profile";
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nSubscription-UserInfo: Download=40; Upload=2; Total=100; expire=1000\r\nProfile-Update-Interval: 8\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        assert_eq!(
+            tick(false),
+            json!({"ok":true,"checked":2,"updated":1,"skipped":1,"failed":[]})
+        );
+        let data = take_ffi_json(buster_load_subscriptions_json());
+        let summary = &data["data"][0];
+        assert_eq!(summary["upload_bytes"], 2);
+        assert_eq!(summary["download_bytes"], 40);
+        assert_eq!(summary["remaining_bytes"], 58);
+        assert_eq!(summary["is_expired"], true);
+        assert_eq!(summary["expire_unix"], 1000);
+        assert_eq!(summary["profile_update_interval_hours"], 8);
+        assert_eq!(tick(false)["skipped"], 2);
+        assert_eq!(
+            take_ffi_json(buster_load_profiles_json())["data"][0]["subscription_id"],
+            id.to_string()
+        );
+        let forced = tick(true);
+        assert_eq!(forced["updated"], 0);
+        assert_eq!(forced["failed"].as_array().unwrap().len(), 2);
+        assert!(!forced.to_string().contains("secret"));
+        responder.join().unwrap();
+        assert_eq!(
+            take_ffi_json(buster_load_profiles_json())["data"],
+            json!([])
+        );
+        assert_eq!(
+            take_ffi_json(buster_load_subscriptions_json())["data"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        if let Some(value) = old {
+            std::env::set_var("BUSTERVPN_DATA_DIR", value)
+        } else {
+            std::env::remove_var("BUSTERVPN_DATA_DIR")
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn capabilities_and_custom_dns_are_validated_at_the_abi() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let old = std::env::var_os("BUSTERVPN_DATA_DIR");
+        std::env::set_var("BUSTERVPN_DATA_DIR", &root);
+        std::fs::create_dir_all(root.join("runtime")).unwrap();
+        std::fs::write(root.join("runtime").join(ADBLOCK_SRS), b"mock").unwrap();
+        let caps = take_ffi_json(buster_get_feature_capabilities_json());
+        assert_eq!(
+            caps["dns_presets"],
+            json!(["Default", "Cloudflare", "Quad9", "AdGuard", "Custom"])
+        );
+        assert_eq!(caps["adblock_ruleset_present"], true);
+        let invalid =
+            c"{\"dns_preset\":\"Custom\",\"custom_dns_servers\":[\"https://name.test/dns-query\"]}";
+        assert_eq!(
+            take_ffi_json(buster_save_settings_json(invalid.as_ptr(), false))["ok"],
+            false
+        );
+        assert!(!root.join("settings.json").exists());
+        let preset = c"{\"dns_preset\":\"Quad9\"}";
+        assert_eq!(
+            take_ffi_json(buster_save_settings_json(preset.as_ptr(), true))["ok"],
+            false
+        );
+        assert_eq!(
+            take_ffi_json(buster_save_settings_json(preset.as_ptr(), false))["ok"],
+            true
+        );
+        let profile = c"hy2://pass@203.0.113.11:443#profile";
+        let result = take_ffi_json(buster_import_share_link_json(profile.as_ptr()));
+        let id = CString::new(result["data"]["profile"]["id"].as_str().unwrap()).unwrap();
+        let result = take_ffi_json(buster_build_connect_params_json(
+            id.as_ptr(),
+            true,
+            false,
+            false,
+        ));
+        let params = &result["data"]["connect_params"];
+        assert_eq!(params["dns_servers"], json!(["9.9.9.9", "149.112.112.112"]));
+        let config: Value =
+            serde_json::from_str(params["config_content"].as_str().unwrap()).unwrap();
+        assert_eq!(config["dns"]["servers"][0]["server"], "9.9.9.9");
+        if let Some(value) = old {
+            std::env::set_var("BUSTERVPN_DATA_DIR", value)
+        } else {
+            std::env::remove_var("BUSTERVPN_DATA_DIR")
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn subscription_delete_rolls_back_through_ffi() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let record = SubscriptionRecord::new("https://example.invalid/test".into(), "Test".into());
+        let id = CString::new(record.id.to_string()).unwrap();
+        let mut profile = ServerProfile::new("Test", BackendKind::Xray, "example.org", 443);
+        profile.raw_link = Some("vless://test@example.org:443".into());
+        profile.subscription_id = Some(record.id);
+        runtime()
+            .unwrap()
+            .block_on(buster_windows::save_profiles_and_subscriptions(
+                &dir,
+                &[profile],
+                &[record],
+            ))
+            .unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join("subscriptions.dat"))
+            .unwrap();
+        let old = std::env::var_os("BUSTERVPN_DATA_DIR");
+        std::env::set_var("BUSTERVPN_DATA_DIR", &dir);
+        let failure = take_ffi_json(buster_delete_subscription_json(id.as_ptr()));
+        drop(lock);
+        let profiles = take_ffi_json(buster_load_profiles_json());
+        let success = take_ffi_json(buster_delete_subscription_json(id.as_ptr()));
+        let remaining = take_ffi_json(buster_load_subscriptions_json());
+        if let Some(value) = old {
+            std::env::set_var("BUSTERVPN_DATA_DIR", value);
+        } else {
+            std::env::remove_var("BUSTERVPN_DATA_DIR");
+        }
+        assert_eq!(failure["ok"], false);
+        assert_eq!(profiles["data"][0]["name"], "Test");
+        assert_eq!(success["data"]["removed_profiles"], 1);
+        assert_eq!(remaining["data"], json!([]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stage_one_ffi_warnings_and_invalid_export_path() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, [0xff]).unwrap();
+        runtime()
+            .unwrap()
+            .block_on(SettingsStore::new(path).load())
+            .unwrap();
+        let warnings = take_ffi_json(buster_take_storage_warnings_json());
+        assert!(Path::new(warnings[0]["backup_path"].as_str().unwrap()).is_file());
+        assert_eq!(
+            take_ffi_json(buster_take_storage_warnings_json()),
+            json!([])
+        );
+        let bad_path = [0xffu8, 0];
+        let error = take_ffi_json(buster_export_diagnostics_zip_json(bad_path.as_ptr().cast()));
+        assert_eq!(error["ok"], false);
+        assert!(error["error"].is_string());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn test_manifest_urls_and_header_exports_match() {
         assert_eq!(
             PRIMARY_MANIFEST_URL,
@@ -1636,6 +1949,10 @@ mod tests {
             "buster_update_subscription_json",
             "buster_delete_subscription_json",
             "buster_list_running_processes_json",
+            "buster_take_storage_warnings_json",
+            "buster_export_diagnostics_zip_json",
+            "buster_refresh_due_subscriptions_json",
+            "buster_get_feature_capabilities_json",
         ] {
             assert!(
                 header.contains(symbol),

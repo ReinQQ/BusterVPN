@@ -37,6 +37,8 @@
     <SolidColorBrush x:Key="BusterTextSecondaryBrush" Color="#FFCBD5E1" />
     <SolidColorBrush x:Key="BusterTextMutedBrush" Color="#FF94A3B8" />
     <SolidColorBrush x:Key="BusterEmeraldBrush" Color="#FF10B981" />
+    <SolidColorBrush x:Key="BusterHintBrush" Color="#FFF6C571" />
+    <SolidColorBrush x:Key="BusterExpiredBrush" Color="#FFFF98AC" />
     <SolidColorBrush x:Key="BusterAmberBrush" Color="#FFF59E0B" />
     <SolidColorBrush x:Key="BusterRoseBrush" Color="#FFF43F5E" />
     <SolidColorBrush x:Key="BusterToastBrush" Color="#F20F1524" />

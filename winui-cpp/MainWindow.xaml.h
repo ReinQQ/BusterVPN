@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,12 +36,13 @@ struct ProfileEntry {
 struct SubscriptionEntry {
     std::string id;
     std::string title;
-    std::string url;
     uint32_t nodeCount{ 0 };
     std::string lastError;
-    int64_t usedBytes{ 0 };
-    int64_t totalBytes{ 0 };
-    bool hasUserInfo{ false };
+    double usedBytes{};
+    double totalBytes{};
+    double remainingBytes{};
+    int64_t expiry{};
+    bool expired{};
 };
 
 struct CoreItemSnapshot {
@@ -378,6 +380,25 @@ private:
     Microsoft::UI::Dispatching::DispatcherQueueTimer sessionTimer_{ nullptr };
     Microsoft::UI::Dispatching::DispatcherQueueTimer ipRefreshTimer_{ nullptr };
     Microsoft::UI::Dispatching::DispatcherQueueTimer startupUpdateTimer_{ nullptr };
+    Microsoft::UI::Dispatching::DispatcherQueueTimer subscriptionTimer_{ nullptr };
+    std::atomic<bool> refreshingSubs_{ false };
+    std::atomic<bool> exportingZip_{ false };
+    std::atomic<bool> smartPending_{ false };
+    std::atomic<bool> presetPending_{ false };
+    uint64_t loadSeq_{}, subSeq_{}, smartSeq_{}, capsSeq_{}, searchSeq_{}, statusSeq_{};
+    bool savePending_{}, statusKnown_{}, ipStarted_{}, storageWarning_{};
+    bool autoRefresh_{};
+    int hours_{ 24 };
+    std::vector<int> intervals_;
+    std::string dnsPreset_{ "Default" };
+    std::vector<std::string> customDns_;
+    bool editingDns_{}, applyingDns_{}, sessionObserved_{};
+    std::atomic<bool> metricsPending_{ false };
+    struct Traffic {
+        double rx{}, tx{}, rxSpeed{}, txSpeed{};
+        uint64_t seconds{};
+        bool available{};
+    } traffic_;
     std::vector<ProfileEntry> profiles_;
     std::vector<ProfileEntry> filteredProfiles_;
     std::vector<ProfileEntry> serversTabFilteredProfiles_;
@@ -457,6 +478,7 @@ private:
     struct SettingsSaveGate {
         std::mutex mutex;
         std::atomic<uint64_t> latestSeq{ 0 };
+        std::atomic<bool> busy{ true };
     };
     std::shared_ptr<SettingsSaveGate> settingsSaveGate_{ std::make_shared<SettingsSaveGate>() };
     std::atomic<bool> pollInFlight_{ false };
@@ -521,14 +543,27 @@ private:
     void SyncPonyOverlayState();
     void TriggerEasterEggFeedback(int clickCount);
     void ShowBannerToast(const std::wstring& message);
+    using UiTask = std::function<void(MainWindow*)>;
+    using BusyFlag = std::atomic<bool> MainWindow::*;
+    void RunWorker(std::function<UiTask()> work, BusyFlag flag = nullptr, UiTask failed = {});
     void LoadProfilesAndSettings();
+    void ApplyLoadedData(const std::string& profiles, const std::string& settings);
+    void LoadCapabilities();
+    void InitializeFeatureControls();
+    void LocalizeFeatures();
+    void UpdateRefreshTimer();
+    void RefreshSubscriptions(bool forceAll, std::string id = {});
+    void ExportDiagnostics();
+    void RenderTraffic();
+    void ShowStorageWarning();
+
     void LoadSubscriptionsAsync();
     void RefreshExternalIpAsync(bool allowRetry = false);
     void RenderExternalIpBar();
     void PollServiceStatus();
     void RefreshLogsAndMetrics();
     void UpdateLogViewerIncremental(const std::vector<std::string>& sanitizedLines);
-    void RefreshServiceAndCoresAsync();
+    void RefreshServiceAndCoresAsync(bool notify = false);
     void RenderCoresStatus();
     void ApplyStatusToUi(const std::string& status, const std::string& activeProfile);
     void RenderFilteredProfiles();

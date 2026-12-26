@@ -1,5 +1,5 @@
-﻿; Standalone NSIS installer for BusterVPN v2.2 (native WinUI 3 client).
-; Expects staged files in STAGE_DIR (default: $%TEMP%\BusterVPN-v2.2-stage).
+﻿; Standalone NSIS installer for BusterVPN v2.3 (native WinUI 3 client).
+; Expects staged files in STAGE_DIR (default: $%TEMP%\BusterVPN-v2.3-stage).
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -10,13 +10,13 @@ SetCompressorDictSize 32
 !include "x64.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.2"
+  !define APP_VERSION "2.3"
 !endif
 !ifndef VI_PRODUCT_VERSION
-  !define VI_PRODUCT_VERSION "2.2.0.0"
+  !define VI_PRODUCT_VERSION "2.3.0.0"
 !endif
 !ifndef STAGE_DIR
-  !define STAGE_DIR "$%TEMP%\BusterVPN-v2.2-stage"
+  !define STAGE_DIR "$%TEMP%\BusterVPN-v2.3-stage"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\BusterVPN_Setup_v${APP_VERSION}.exe"
@@ -275,7 +275,20 @@ Function AcceptSafeInstallDir
   Call SanitizeDirPath
   Pop $R0
 
+  ${If} $R0 != ""
+    GetFullPathName $R0 "$R0"
+    Push $R0
+    Call SanitizeDirPath
+    Pop $R0
+  ${EndIf}
   !insertmacro _RejectForbiddenDir "$LOCALAPPDATA\BusterVPN"
+  StrCpy $R1 "$LOCALAPPDATA\BusterVPN\"
+  Push $R2
+  StrLen $R2 $R1
+  StrCpy $R2 $R0 $R2
+  StrCmp $R2 $R1 0 +2
+    StrCpy $R0 ""
+  Pop $R2
   !insertmacro _RejectForbiddenDir "$LOCALAPPDATA\app.bustervpn.client"
   !insertmacro _RejectForbiddenDir "$LOCALAPPDATA"
   !insertmacro _RejectForbiddenDir "$LOCALAPPDATA\Programs"
@@ -329,15 +342,6 @@ Function CleanOldInstallDir
     Delete "$R0\BusterVPN.WinUI.exe"
     Delete "$R0\Uninstall.exe"
     RMDir "$R0"
-  ${EndIf}
-FunctionEnd
-
-Function CleanLegacyLocalAppData
-  StrCpy $R0 "$LOCALAPPDATA\BusterVPN"
-  ${If} ${FileExists} "$R0\${APP_EXE}"
-  ${OrIf} ${FileExists} "$R0\buster-app.exe"
-    !insertmacro RemovePayload "$R0"
-    Delete "$R0\BusterVPN.WinUI.exe"
   ${EndIf}
 FunctionEnd
 
@@ -437,6 +441,15 @@ FunctionEnd
 Section "Main" SEC_MAIN
   SectionIn RO
 
+  ; Validate silent installs as well as the interactive directory page.
+  Push $INSTDIR
+  Call AcceptSafeInstallDir
+  Pop $INSTDIR
+  ${If} $INSTDIR == ""
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+
   ; 1. Stop BusterVPNService and running processes before cleaning or overwriting binaries.
   DetailPrint "Остановка службы ${SERVICE_NAME} и запущенных процессов..."
   !insertmacro RequestTrayExit
@@ -445,10 +458,6 @@ Section "Main" SEC_MAIN
   ; 2. Remove stale WebView2 caches and legacy obsolete core/temp files ONLY.
   ; CRITICAL: Never delete %LOCALAPPDATA%\BusterVPN\ settings.json, profiles.dat/json, subscriptions.dat/json, *.log, logs\, or runtime\.
   RMDir /r "$LOCALAPPDATA\app.bustervpn.client\EBWebView"
-  Delete "$LOCALAPPDATA\BusterVPN\runtime\hysteria.exe"
-  Delete "$LOCALAPPDATA\BusterVPN\runtime\geoip.dat"
-  Delete "$LOCALAPPDATA\BusterVPN\runtime\geosite.dat"
-  Delete "$LOCALAPPDATA\BusterVPN\runtime\hysteria_config.yaml"
   ReadEnvStr $1 "ProgramData"
   ${If} $1 != ""
     Delete "$1\BusterVPN\runtime\hysteria.exe"
@@ -457,10 +466,7 @@ Section "Main" SEC_MAIN
     Delete "$1\BusterVPN\runtime\hysteria_config.yaml"
   ${EndIf}
 
-  ; 3. Purge legacy v2.0.0 WinUI 3 payload left inside %LOCALAPPDATA%\BusterVPN\ (preserving user data).
-  Call CleanLegacyLocalAppData
-
-  ; 4. Cleanly remove previous installation binaries/folders from $INSTDIR and any legacy install paths.
+  ; 3. Cleanly remove previous installation binaries/folders from $INSTDIR and any legacy install paths.
   Push "$INSTDIR"
   Call CleanOldInstallDir
 
@@ -482,13 +488,13 @@ Section "Main" SEC_MAIN
   !insertmacro _PurgeUninstallRegKeys
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
 
-  ; 5. Copy fresh staged v2.2 application payload (excluding debug/dev/log artifacts).
+  ; 4. Copy fresh staged v2.3 application payload (excluding debug/dev/log artifacts).
   SetOutPath "$INSTDIR"
   ; InstallPayload includes buster-updater.exe, service, WinAppSDK, assets and cores.
   !insertmacro InstallPayload
   SetOutPath "$INSTDIR"
 
-  ; 6. Verify registered ImagePath and wait for SERVICE_RUNNING.
+  ; 5. Verify registered ImagePath and wait for SERVICE_RUNNING.
   !insertmacro ManageService Register
 
   ; If autostart Task Scheduler task already exists, update its target to the new $INSTDIR\BusterVPN.exe.
@@ -499,14 +505,14 @@ Section "Main" SEC_MAIN
     Pop $0
   ${EndIf}
 
-  ; 7. Remove all stale Start Menu / Desktop shortcuts across BOTH user & all-users contexts,
+  ; 6. Remove all stale Start Menu / Desktop shortcuts across BOTH user & all-users contexts,
   ;    then create a SINGLE flat Start Menu shortcut and Desktop shortcut with explicit icon index 0.
   !insertmacro _CleanAllShortcuts
   SetShellVarContext all
   CreateShortCut "$SMPROGRAMS\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
   CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 
-  ; 8. Write uninstaller and canonical 64-bit Add/Remove Programs metadata.
+  ; 7. Write uninstaller and canonical 64-bit Add/Remove Programs metadata.
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   SetRegView 64
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayName" "${APP_NAME}"
@@ -519,7 +525,7 @@ Section "Main" SEC_MAIN
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoRepair" 1
 
-  ; 9. Refresh Windows shell icon cache so crisp v2.2 icons appear immediately.
+  ; 8. Refresh Windows shell icon cache so crisp v2.3 icons appear immediately.
   !insertmacro _RefreshShellIconCache
 SectionEnd
 

@@ -1,6 +1,6 @@
 # BusterVPN Architecture Specification
 
-This document defines the architectural contract, subsystem boundaries, IPC communication protocols, process supervision model, and network recovery mechanisms of **BusterVPN v2.2**.
+This document defines the architectural contract, subsystem boundaries, IPC communication protocols, process supervision model, and network recovery mechanisms of **BusterVPN v2.3**.
 
 ---
 
@@ -27,7 +27,7 @@ flowchart TB
         end
 
         subgraph FFI ["crates/buster-ffi (buster_ffi.dll)"]
-            ABI["Panic-Safe C ABI (21 Exports, buster_ffi.h)"]
+            ABI["Panic-Safe C ABI (36 Exports, buster_ffi.h)"]
             PROXY_MGR["HKCU WinINET Proxy Control"]
             STORES["DPAPI Stores, Fuzzy Search, Updater, Diagnostics"]
         end
@@ -101,15 +101,32 @@ Communication utilizes newline-delimited JSON (`\n`) over `\\.\pipe\BusterVPNSer
 
 ---
 
-## 5. Native client updates in v2.2
+Asset discovery checks an absolute `BUSTERVPN_CORES_DIR` override, the executable's `cores` directory and the Program Files installation. Debug builds also search the workspace. Client and service runtime directories are separate.
+
+## 5. Installation and native client updates in v2.3
+
+`winui-cpp/BusterVPN-Setup.nsi` installs the WinUI 3 payload, registers the service and handles upgrades and removal. The default installation directory is `%LOCALAPPDATA%\Programs\BusterVPN`. Both `BusterVPN.exe` and the compatibility entry point `buster-app.exe` ship with the application.
 
 WinUI passes the exact checked version, URL and SHA-256 through the FFI. The client verifies the streamed ZIP and stages both entry points, the service, CLI, FFI, native updater, PRI and five core components. After confirmed VPN disconnect and WinINET restoration, WinUI hands off to a temporary copy of `buster-updater.exe`. Directory write access and SCM rights independently determine elevation.
 
 The runner waits for the client process, checks the payload inventory and controls the service through SCM. It backs up replaced files, verifies both entry points and restores the previous running state. Copy, verification and service-start errors initiate rollback. Elevated relaunch uses desktop Explorer. The [update contract](UPDATER_TRANSITION.md) describes the job, results and retained diagnostics.
 
-### Historical transition through v2.1
+The legacy transition export remains available to older clients.
 
-Earlier clients used the transition batch script. Its original goals were to
-1. Stop `BusterVPNService` cleanly before replacing `buster-service.exe`.
-2. Preserve `BusterVPN.exe` + `buster-app.exe` entry points so `1.6.1` self-update launch hooks never fail.
-3. Safely remove obsolete legacy cores and stale WebView2 `EBWebView` caches **only after** copy succeeds, while strictly preserving `profiles.dat`, `subscriptions.dat`, `settings.json`, and `xray.exe`.
+## 6. User storage and diagnostics
+
+The interactive user's DPAPI stores are `profiles.dat` (BVPN1) and `subscriptions.dat` (BVPN2). On first load without a store, the client validates the legacy JSON, writes encrypted data and archives the original. Existing mirrors next to valid encrypted stores are archived too. The timestamped migration backups contain plaintext and must be treated as credentials.
+
+Subscription mutations acquire the subscriptions lock before the profiles lock. A single blocking worker stages encrypted replacements and rollback data, then publishes each file by rename. If the second replacement fails, the first is restored. This handles write errors within the process. A power loss between renames still requires recovery.
+
+An unreadable JSON structure in `settings.json` is moved to `settings.json.corrupted.<timestamp>.bak` before defaults are returned. The UI can drain warnings with `buster_take_storage_warnings_json()`.
+
+`buster_export_diagnostics_zip_json(NULL)` writes a timestamped ZIP in the user's BusterVPN logs directory. A caller may supply a new file path. The export accepts only the listed logs, update result, settings, runtime configuration, service logs, conflicts and environment summary. It sanitizes content before writing. Unavailable inputs, malformed JSON and sources over 8 MiB are listed in `manifest.txt`. Service requests share a two-second window. Both new exports return owned strings for `buster_free_string`. Call the synchronous export off the WinUI thread.
+
+## 7. Optional features and session status
+
+The caller schedules `buster_refresh_due_subscriptions_json(false)` off the UI thread. Automatic updates default to off. A provider interval overrides the 24-hour default, bounded to 1–168 hours. A forced refresh ignores both intervals and opt-in flags. The fetch runs outside storage locks and the result is discarded if the record was removed or updated meanwhile.
+
+`buster_get_feature_capabilities_json()` reports local AdBlock availability and supported `dns_preset` values. The legacy `dns_profile` stays inert. Custom DNS uses the first validated resolver for the tunnel. Windows receives only standalone IPv4 addresses, falling back to the v2.2 pair. The optional `geosite-category-ads-all.srs` is separate from the five required components.
+
+`GetStatus` includes session bytes, rates in bytes per second and monotonic connection duration. The service samples the active `BusterVPN_TUN` once per second. Clients should hide rates when `telemetry_available` is false, including on older services and in proxy-only sessions.

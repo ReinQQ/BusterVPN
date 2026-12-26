@@ -48,40 +48,12 @@ pub fn check_system_conflicts(tunnel_active: bool) -> anyhow::Result<ConflictRep
     })
 }
 
-/// Locates `buster-service.exe` in standard install or development locations.
-fn find_service_executable() -> Option<std::path::PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("buster-service.exe");
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-            for ancestor in dir.ancestors().take(5) {
-                let target_bin = ancestor.join("target").join("release").join("buster-service.exe");
-                if target_bin.is_file() {
-                    return Some(target_bin);
-                }
-            }
-        }
-    }
-    for candidate in [
-        r"C:\Program Files\BusterVPN\buster-service.exe",
-        r"C:\BUSTERVPN\antivpnv2\target\release\buster-service.exe",
-    ] {
-        let p = std::path::Path::new(candidate);
-        if p.is_file() {
-            return Some(p.to_path_buf());
-        }
-    }
-    None
-}
-
 /// Executes a blocking maintenance action (`install_service`, `start_service`, `restart_service`,
 /// `flush_dns_wininet`, `clean_killswitch_rules`, `enable_autostart`, or `disable_autostart`).
 pub fn run_maintenance_action(action: &str, app_data_dir: &Path) -> Result<String, WindowsError> {
     match action.trim().to_ascii_lowercase().as_str() {
         "install_service" => {
-            let svc_exe = find_service_executable().ok_or_else(|| {
+            let svc_exe = buster_core::assets::find_service_executable().ok_or_else(|| {
                 WindowsError::ProcessStart("Не найден buster-service.exe для установки службы".to_string())
             })?;
             WindowsServiceManager::install_service(&svc_exe).map_err(|e| {

@@ -1,3 +1,5 @@
+mod dns;
+pub use dns::resolve_dns;
 pub mod singbox_builder;
 
 pub use singbox_builder::*;
@@ -22,3 +24,6 @@ pub enum ConfigBuildError {
     #[error("Validation error: {0}")]
     Validation(String),
 }
+
+#[cfg(test)]
+mod dns_tests;

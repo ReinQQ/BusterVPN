@@ -231,6 +231,22 @@ BUSTER_FFI_API char* buster_delete_subscription_json(const char* sub_id);
  */
 BUSTER_FFI_API char* buster_list_running_processes_json(void);
 
+/** Drains pending storage warnings as a JSON array. Free with buster_free_string. */
+BUSTER_FFI_API char* buster_take_storage_warnings_json(void);
+
+/** Writes a sanitized ZIP. NULL selects a timestamped file in the user's logs folder.
+ * Returns {ok,path,included,missing} or {ok:false,error}. Free with buster_free_string.
+ */
+BUSTER_FFI_API char* buster_export_diagnostics_zip_json(const char* output_path_or_null);
+
+/** Run off the UI thread on each scheduler tick. force_all bypasses opt-in and intervals.
+ * Returns {ok,checked,updated,skipped,failed} or {ok:false,error}. Free with buster_free_string.
+ */
+BUSTER_FFI_API char* buster_refresh_due_subscriptions_json(bool force_all);
+
+/** Returns {adblock_ruleset_present,dns_presets} or {ok:false,error}. Free with buster_free_string. */
+BUSTER_FFI_API char* buster_get_feature_capabilities_json(void);
+
 #ifdef __cplusplus
 }
 #endif

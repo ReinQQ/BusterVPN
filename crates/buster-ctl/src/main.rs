@@ -163,6 +163,10 @@ async fn cmd_connect(profile_target: Option<&str>) -> Result<()> {
         bail!("BusterVPNService is not running. Please start it with 'busterctl service start'.");
     }
 
+    let settings = buster_windows::SettingsStore::new(dirs_app_data().join("settings.json"))
+        .load().await?;
+    let dns = buster_core::resolve_dns(settings.dns_preset, &settings.custom_dns_servers)
+        .map_err(anyhow::Error::msg)?;
     let profiles = load_profiles()?;
     if profiles.is_empty() {
         bail!("No server profiles found in BusterVPN profile storage.");
@@ -199,11 +203,7 @@ async fn cmd_connect(profile_target: Option<&str>) -> Result<()> {
     let server_ips = buster_windows::resolve_server_ipv4(&host).unwrap_or_default();
 
     let runtime_dir = dirs_app_data().join("runtime");
-    let extra_search_dirs = vec![
-        PathBuf::from(r"C:\Program Files\BusterVPN\cores"),
-        PathBuf::from(r"C:\BUSTERVPN\antivpnv2\cores"),
-        PathBuf::from(r"C:\ProgramData\BusterVPN\runtime"),
-    ];
+    let extra_search_dirs = [buster_core::assets::service_data_dir().join("runtime")];
     buster_windows::sync_runtime_assets(&runtime_dir, &extra_search_dirs)
         .context("Failed to synchronize runtime assets")?;
 
@@ -218,6 +218,12 @@ async fn cmd_connect(profile_target: Option<&str>) -> Result<()> {
         params.working_dir = Some(cd);
     }
     params.resolved_server_ips = Some(server_ips.clone());
+    params.dns_preset = settings.dns_preset;
+    params.dns_servers = Some(settings.custom_dns_servers);
+    params.adblock_enabled = settings.adblock_enabled;
+    if settings.adblock_enabled && !runtime_dir.join(buster_core::assets::ADBLOCK_SRS).is_file() {
+        eprintln!("AdBlock unavailable: missing {}", buster_core::assets::ADBLOCK_SRS);
+    }
     let is_vless = parsed
         .xray
         .as_ref()
@@ -260,7 +266,7 @@ async fn cmd_connect(profile_target: Option<&str>) -> Result<()> {
         core_args,
         server_host: host,
         server_ips,
-        dns_servers: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+        dns_servers: dns.adapter,
         kill_switch: true,
         tun_enabled: true,
         http_port: Some(http_port),
@@ -282,7 +288,8 @@ fn cmd_service(action: &str) -> Result<()> {
             println!("BusterVPNService SCM Status: {:?}", status);
         }
         "install" => {
-            let exe_path = find_service_executable()?;
+            let exe_path = buster_core::assets::find_service_executable()
+                .context("Could not locate buster-service.exe next to busterctl or in Program Files")?;
             println!("Installing BusterVPNService from: {}", exe_path.display());
             WindowsServiceManager::install_service(&exe_path)?;
             println!("BusterVPNService installed successfully.");
@@ -314,41 +321,13 @@ fn cmd_service(action: &str) -> Result<()> {
     Ok(())
 }
 
-fn find_service_executable() -> Result<PathBuf> {
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let cand = dir.join("buster-service.exe");
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-    }
-
-    let default_inst = PathBuf::from(r"C:\Program Files\BusterVPN\buster-service.exe");
-    if default_inst.is_file() {
-        return Ok(default_inst);
-    }
-
-    let default_inst2 = PathBuf::from(r"C:\BUSTERVPN\antivpnv2\target\release\buster-service.exe");
-    if default_inst2.is_file() {
-        return Ok(default_inst2);
-    }
-
-    let default_inst3 = PathBuf::from(r"C:\BUSTERVPN\buster-service.exe");
-    if default_inst3.is_file() {
-        return Ok(default_inst3);
-    }
-
-    bail!("Could not locate buster-service.exe. Please ensure buster-service.exe is next to busterctl.exe or installed in Program Files.")
-}
-
 fn load_profiles() -> Result<Vec<ServerProfile>> {
     const MAGIC: &[u8] = b"BVPN1";
     const PURPOSE: &str = "ProfileStore";
 
     let candidate_dirs = [
         dirs_app_data(),
-        PathBuf::from(r"C:\ProgramData\BusterVPN"),
+        buster_core::assets::service_data_dir(),
     ];
 
     for dir in &candidate_dirs {
@@ -369,7 +348,7 @@ fn load_profiles() -> Result<Vec<ServerProfile>> {
         }
 
         let json_path = dir.join("profiles.json");
-        if json_path.is_file() {
+        if !dat_path.try_exists()? && json_path.is_file() {
             if let Ok(content) = std::fs::read_to_string(&json_path) {
                 if let Ok(profiles) = serde_json::from_str::<Vec<ServerProfile>>(&content) {
                     return Ok(profiles);

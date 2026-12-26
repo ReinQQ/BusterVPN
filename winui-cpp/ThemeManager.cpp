@@ -870,6 +870,8 @@ void ThemeManager::ApplyToWindow(
     UpdateBrushColor(rootGrid, L"BusterToggleOnTrackHoverBrush", accentHover);
     UpdateBrushColor(rootGrid, L"BusterToggleOnKnobBrush", accentText);
 
+    UpdateBrushColor(rootGrid, L"BusterHintBrush", theme.isLight ? Argb(255, 0x80, 0x45, 0x06) : Argb(255, 0xF6, 0xC5, 0x71));
+    UpdateBrushColor(rootGrid, L"BusterExpiredBrush", theme.isLight ? Argb(255, 0xA1, 0x17, 0x40) : Argb(255, 0xFF, 0x98, 0xAC));
     if (theme.isLight) {
         UpdateBrushColor(rootGrid, L"BusterEmeraldBrush", Argb(255, 0x05, 0x96, 0x69));
         UpdateBrushColor(rootGrid, L"BusterAmberBrush", Argb(255, 0xD9, 0x77, 0x06));

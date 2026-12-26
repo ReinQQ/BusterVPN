@@ -1,6 +1,8 @@
 use std::path::Path;
 use serde_json::{json, Map, Value};
-use crate::config::ConfigBuildError;
+use crate::assets::ADBLOCK_SRS;
+use crate::config::{resolve_dns, ConfigBuildError};
+use crate::models::DnsPreset;
 use crate::models::{
     RoutingAction, RoutingMatchType, RoutingMode, RoutingRule,
     ServerProfile, SplitTunnelMode, SplitTunnelingConfig, XrayProtocol, XraySecurity, XrayTransport,
@@ -37,6 +39,8 @@ pub struct SingboxBuildParams<'a> {
     pub block_quic: bool,
     pub routing_rules: &'a [RoutingRule],
     pub split_tunneling: Option<SplitTunnelingConfig>,
+    pub adblock_enabled: bool,
+    pub dns_preset: DnsPreset,
     pub dns_servers: Option<Vec<String>>,
     pub working_dir: Option<&'a Path>,
     pub interface_name: Option<&'a str>,
@@ -56,6 +60,8 @@ impl<'a> SingboxBuildParams<'a> {
             block_quic: true,
             routing_rules: &[],
             split_tunneling: None,
+            adblock_enabled: false,
+            dns_preset: DnsPreset::Default,
             dns_servers: None,
             working_dir: None,
             interface_name: None,
@@ -77,9 +83,8 @@ pub fn build_singbox_config(params: &SingboxBuildParams) -> Result<String, Confi
         }),
     );
 
-    // 2. DNS block: always use reliable leak-safe default DNS (proxied 1.1.1.1 + direct 77.88.8.8 for RU/local)
-    let _ = &params.dns_servers;
-    let remote_dns_server = "1.1.1.1";
+    let dns = resolve_dns(params.dns_preset, params.dns_servers.as_deref().unwrap_or_default())
+        .map_err(ConfigBuildError::Validation)?;
 
     let clean_path = |p: &std::path::Path| -> String {
         let s = p.to_string_lossy().to_string();
@@ -146,19 +151,26 @@ pub fn build_singbox_config(params: &SingboxBuildParams) -> Result<String, Confi
         "server": "remote"
     }));
 
+    let mut process_dns = Vec::new();
     if let Some((SplitTunnelMode::ProxySelected, ref expanded_names, ref path_regexes)) = active_split {
         if !path_regexes.is_empty() {
-            dns_rules.push(json!({
+            process_dns.push(json!({
                 "process_path_regex": path_regexes,
                 "server": "remote"
             }));
         }
         if !expanded_names.is_empty() {
-            dns_rules.push(json!({
+            process_dns.push(json!({
                 "process_name": expanded_names,
                 "server": "remote"
             }));
         }
+    }
+
+    // Preserve v2.2 ordering for Default. Opt-in resolvers must never capture
+    // bootstrap or control domains through a selected application's process rule.
+    if params.dns_preset == DnsPreset::Default {
+        dns_rules.append(&mut process_dns);
     }
 
     // Explicit rule: VPN server domain resolves via local DNS (direct) to eliminate domain lookup deadlock
@@ -174,6 +186,8 @@ pub fn build_singbox_config(params: &SingboxBuildParams) -> Result<String, Confi
         "domain": BUSTER_CONTROL_DOMAINS,
         "server": "local"
     }));
+
+    dns_rules.append(&mut process_dns);
 
     if !is_proxy_selected && params.bypass_ru {
         // Rule-sets or domain suffixes for local bypass
@@ -196,12 +210,7 @@ pub fn build_singbox_config(params: &SingboxBuildParams) -> Result<String, Confi
         "dns".to_string(),
         json!({
             "servers": [
-                {
-                    "tag": "remote",
-                    "type": "udp",
-                    "server": remote_dns_server,
-                    "detour": "proxy"
-                },
+                dns.remote,
                 {
                     "tag": "local",
                     "type": "udp",
@@ -350,6 +359,27 @@ pub fn build_singbox_config(params: &SingboxBuildParams) -> Result<String, Confi
         "domain": BUSTER_CONTROL_DOMAINS,
         "outbound": "direct"
     }));
+    if params.adblock_enabled {
+        let path = params.working_dir.unwrap_or_else(|| Path::new(".")).join(ADBLOCK_SRS);
+        if path.is_file() {
+            let rule_sets = route_map.entry("rule_set").or_insert_with(|| json!([]));
+            if let Some(list) = rule_sets.as_array_mut() {
+                list.push(json!({
+                    "tag": "geosite-ads", "type": "local", "format": "binary",
+                    "path": clean_path(&path)
+                }));
+            }
+            // Also cover the CLI and connections with no process attribution.
+            rules.push(json!({"domain": BUSTER_CONTROL_DOMAINS, "outbound":"direct"}));
+            if !server_domains.is_empty() {
+                rules.push(json!({"domain":server_domains, "outbound":"direct"}));
+            }
+            rules.push(json!({"rule_set":["geosite-ads"], "action":"reject"}));
+        } else {
+            tracing::warn!("AdBlock disabled for this connection: {ADBLOCK_SRS} missing");
+        }
+    }
+
     // 7. Private LAN bypass
     if params.bypass_local_networks {
         rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
@@ -1154,7 +1184,8 @@ mod tests {
             ("AnyTLS", "anytls://anytls_password@anytls.example.com:443?sni=anytls.example.com#AnyTLSTest"),
         ];
 
-        let cores_dir = std::path::Path::new(r"C:\BUSTERVPN\antivpnv2\cores");
+        let cores_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cores");
+        let cores_dir = cores_dir.as_path();
         let singbox_exe = cores_dir.join("sing-box.exe");
 
         if !singbox_exe.is_file() {
@@ -1276,7 +1307,8 @@ mod tests {
         assert_eq!(v["outbounds"][1]["protocol"], "freedom");
 
         // Verify with bundled xray.exe if present
-        let cores_dir = std::path::Path::new(r"C:\BUSTERVPN\antivpnv2\cores");
+        let cores_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cores");
+        let cores_dir = cores_dir.as_path();
         let xray_exe = cores_dir.join("xray.exe");
         if xray_exe.is_file() {
             let temp_cfg = std::env::temp_dir().join("test_detour_xray.json");
@@ -1421,7 +1453,8 @@ mod tests {
         assert!(p_split_idx + 1 < p_geosite_idx, "ProxySelected split rules must precede geosite-ru");
 
         // Validate both configs against real sing-box.exe if bundled
-        let cores_dir = std::path::Path::new(r"C:\BUSTERVPN\antivpnv2\cores");
+        let cores_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cores");
+        let cores_dir = cores_dir.as_path();
         let singbox_exe = cores_dir.join("sing-box.exe");
         if singbox_exe.is_file() {
             let temp_dir = std::env::temp_dir();

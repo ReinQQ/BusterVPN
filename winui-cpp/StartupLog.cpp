@@ -17,6 +17,12 @@ namespace {
 std::mutex g_logMutex;
 
 std::filesystem::path GetLogPath() {
+    wchar_t overrideDir[32768]{};
+    const DWORD size = GetEnvironmentVariableW(L"BUSTERVPN_DATA_DIR", overrideDir, 32768);
+    if (size && size < 32768 && std::filesystem::path(overrideDir).is_absolute()) {
+        std::filesystem::create_directories(overrideDir);
+        return std::filesystem::path(overrideDir) / L"winui_startup.log";
+    }
     PWSTR localAppData = nullptr;
     std::filesystem::path baseDir;
     const HRESULT hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData);

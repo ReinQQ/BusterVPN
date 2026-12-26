@@ -72,6 +72,22 @@ std::string WideToUtf8(std::wstring_view wide) {
     return out;
 }
 
+std::string FfiBridge::TakeStorageWarningsJson() {
+    return FfiString(buster_take_storage_warnings_json()).to_string();
+}
+
+std::string FfiBridge::ExportDiagnosticsZipJson(const char* pathUtf8) {
+    return FfiString(buster_export_diagnostics_zip_json(pathUtf8)).to_string();
+}
+
+std::string FfiBridge::RefreshDueSubscriptionsJson(bool forceAll) {
+    return FfiString(buster_refresh_due_subscriptions_json(forceAll)).to_string();
+}
+
+std::string FfiBridge::GetFeatureCapabilitiesJson() {
+    return FfiString(buster_get_feature_capabilities_json()).to_string();
+}
+
 std::string FfiBridge::LoadProfilesJson() {
     FfiString res(buster_load_profiles_json());
     return res.to_string();

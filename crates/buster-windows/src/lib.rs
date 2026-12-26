@@ -3,6 +3,7 @@
 
 pub mod autostart;
 pub mod diagnostics;
+pub mod diagnostics_bundle;
 pub mod error;
 pub mod dpapi;
 pub mod firewall;
@@ -20,6 +21,7 @@ pub mod storage;
 
 pub use autostart::*;
 pub use diagnostics::*;
+pub use diagnostics_bundle::{export_diagnostics_zip, DiagnosticsBundle};
 pub use error::*;
 pub use dpapi::*;
 pub use firewall::*;

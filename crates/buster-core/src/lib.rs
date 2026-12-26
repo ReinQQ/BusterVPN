@@ -1,5 +1,6 @@
 //! BusterVPN Core library: data models, link parsers, config builders, and subscriptions.
 
+pub mod assets;
 pub mod config;
 pub mod country;
 pub mod models;

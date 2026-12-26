@@ -107,7 +107,7 @@
                                     UseLayoutRounding="True"
                                     VerticalAlignment="Center">
                                 <TextBlock x:Name="VersionBadgeText"
-                                           Text="v2.2"
+                                           Text="v2.3"
                                            TextWrapping="NoWrap"
                                            HorizontalAlignment="Center"
                                            VerticalAlignment="Center"
@@ -468,7 +468,7 @@
                                                            TextTrimming="CharacterEllipsis"
                                                            Foreground="{ThemeResource BusterTextMutedBrush}" />
                                             </StackPanel>
-                                            <Border x:Name="SessionTimerPill"
+                                            <Border x:Name="SessionTimerPill" Visibility="Collapsed"
                                                     Grid.Column="1"
                                                     Height="24"
                                                     Padding="10,0"
@@ -482,7 +482,7 @@
                                                 <TextBlock x:Name="SessionTimerText"
                                                            Text="00:00:00"
                                                            VerticalAlignment="Center"
-                                                           FontFamily="{StaticResource BusterBodyMediumFont}"
+                                                           FontFamily="{StaticResource BusterMonoFont}"
                                                            FontWeight="Normal"
                                                            FontSize="11"
                                                            Foreground="{ThemeResource BusterTextSecondaryBrush}" />
@@ -882,6 +882,26 @@
                                              FontSize="11.5"
                                              TextChanged="OnSearchTextChanged" />
 
+                                    <Border x:Name="TrafficStrip" Visibility="Collapsed" Padding="10,6" CornerRadius="10"
+                                            Background="{ThemeResource BusterCardAltBrush}" BorderThickness="1"
+                                            BorderBrush="{ThemeResource BusterSubtleBorderBrush}">
+                                        <Grid ColumnSpacing="10">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel x:Name="SpeedPanel" Spacing="2">
+                                                <TextBlock x:Name="SpeedLabel" FontFamily="{StaticResource BusterBodyMediumFont}" FontSize="11" Foreground="{ThemeResource BusterTextSecondaryBrush}" />
+                                                <TextBlock x:Name="SpeedText" FontFamily="{StaticResource BusterMonoFont}" FontSize="11" Foreground="{ThemeResource BusterTextPrimaryBrush}" />
+                                            </StackPanel>
+                                            <StackPanel x:Name="TotalsPanel" Grid.Column="1" Spacing="2">
+                                                <TextBlock x:Name="TotalsLabel" FontFamily="{StaticResource BusterBodyMediumFont}" FontSize="11" Foreground="{ThemeResource BusterTextSecondaryBrush}" />
+                                                <TextBlock x:Name="TotalsText" FontFamily="{StaticResource BusterMonoFont}" FontSize="11" Foreground="{ThemeResource BusterTextPrimaryBrush}" />
+                                            </StackPanel>
+                                            <TextBlock x:Name="TrafficUnavailable" Grid.ColumnSpan="2" FontFamily="{StaticResource BusterBodyFont}" FontSize="12" Foreground="{ThemeResource BusterTextSecondaryBrush}" />
+                                        </Grid>
+                                    </Border>
+
                                     <Border x:Name="QuickAnswerCard"
                                             Visibility="Collapsed"
                                             Padding="12,9"
@@ -1230,17 +1250,26 @@
                                     Padding="12,8"
                                     CornerRadius="10"
                                     FontSize="12"
-                                    Content="Обновить подписки"
+                                    Content="Обновить все"
                                     Click="OnRefreshAllSubsClicked" />
                         </Grid>
 
-                        <TextBox x:Name="ServersSearchBox"
-                                 Grid.Row="1"
-                                 FontFamily="{StaticResource BusterBodyFont}"
-                                 FontWeight="Normal"
-                                 CornerRadius="10"
-                                 PlaceholderText="Поиск по стране, городу, бренду (испания, греция, vk, de)..."
-                                 TextChanged="OnServersSearchTextChanged" />
+                        <StackPanel Grid.Row="1" Spacing="8">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="ServersSearchBox" FontFamily="{StaticResource BusterBodyFont}" CornerRadius="10"
+                                         TextChanged="OnServersSearchTextChanged" />
+                                <TextBlock x:Name="AutoSubsLabel" Grid.Column="1" FontFamily="{StaticResource BusterBodyMediumFont}"
+                                           FontSize="12" VerticalAlignment="Center" Foreground="{ThemeResource BusterTextPrimaryBrush}" />
+                                <ToggleSwitch x:Name="AutoSubsToggle" Grid.Column="2" Style="{StaticResource BusterToggleSwitchStyle}" />
+                                <ComboBox x:Name="SubsInterval" Grid.Column="3" MinWidth="86" FontFamily="{StaticResource BusterBodyFont}" FontSize="12" />
+                            </Grid>
+                        </StackPanel>
 
                         <Border x:Name="SubscriptionsCard"
                                 Grid.Row="2"
@@ -1259,7 +1288,9 @@
                                            FontWeight="Normal"
                                            FontSize="12"
                                            Foreground="{ThemeResource BusterTextSecondaryBrush}" />
-                                <StackPanel x:Name="SubscriptionsListPanel" Spacing="6" />
+                                <ScrollViewer MaxHeight="166" VerticalScrollBarVisibility="Auto">
+                                    <StackPanel x:Name="SubscriptionsListPanel" Spacing="6" />
+                                </ScrollViewer>
                             </StackPanel>
                         </Border>
 
@@ -1572,6 +1603,49 @@
                                                       Style="{StaticResource BusterToggleSwitchStyle}"
                                                       Toggled="OnRoutingToggleChanged" />
                                     </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <Border x:Name="DnsCard" Padding="14" CornerRadius="14"
+                                    Background="{ThemeResource BusterCardBrush}" BorderBrush="{ThemeResource BusterSubtleBorderBrush}" BorderThickness="1">
+                                <StackPanel Spacing="9">
+                                    <Grid ColumnSpacing="10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="AdBlockLabel" VerticalAlignment="Center" FontFamily="{StaticResource BusterBodyMediumFont}"
+                                                   FontSize="13" Foreground="{ThemeResource BusterTextPrimaryBrush}" />
+                                        <FontIcon x:Name="AdBlockLock" Grid.Column="1" Glyph="&#xE72E;" FontSize="11" Visibility="Collapsed" Foreground="{ThemeResource BusterHintBrush}" />
+                                        <ToggleSwitch x:Name="AdBlockToggle" Grid.Column="2" Style="{StaticResource BusterToggleSwitchStyle}" />
+                                    </Grid>
+                                    <TextBlock x:Name="MissingAdsHint" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12"
+                                               FontFamily="{StaticResource BusterBodyFont}" Foreground="{ThemeResource BusterHintBrush}" />
+                                    <Grid ColumnSpacing="10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="DNS" VerticalAlignment="Center" FontFamily="{StaticResource BusterBodyMediumFont}" FontSize="13" Foreground="{ThemeResource BusterTextPrimaryBrush}" />
+                                        <FontIcon x:Name="DnsLock" Grid.Column="1" Glyph="&#xE72E;" FontSize="11" Visibility="Collapsed" Foreground="{ThemeResource BusterHintBrush}" />
+                                        <ComboBox x:Name="DnsSelector" AutomationProperties.Name="DNS" Grid.Column="2" Width="248" FontSize="12" FontFamily="{StaticResource BusterBodyFont}" />
+                                    </Grid>
+                                    <StackPanel x:Name="CustomDnsPanel" Visibility="Collapsed" Spacing="6">
+                                        <TextBlock x:Name="DnsHelp" TextWrapping="Wrap" FontFamily="{StaticResource BusterBodyFont}" FontSize="12" Foreground="{ThemeResource BusterTextSecondaryBrush}" />
+                                        <Grid ColumnSpacing="8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBox x:Name="CustomDnsInput" AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="84"
+                                                     FontFamily="{StaticResource BusterMonoFont}" FontSize="12" PlaceholderText="1.1.1.1, https://9.9.9.9/dns-query" />
+                                            <Button x:Name="ApplyDnsButton" Grid.Column="1" Style="{StaticResource BusterSecondaryButtonStyle}" FontSize="12" />
+                                        </Grid>
+                                        <TextBlock x:Name="DnsError" Visibility="Collapsed" TextWrapping="Wrap" FontFamily="{StaticResource BusterBodyFont}" FontSize="12" Foreground="{ThemeResource BusterExpiredBrush}" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="DnsLockHint" Visibility="Collapsed" TextWrapping="Wrap" FontSize="11" FontFamily="{StaticResource BusterBodyFont}" Foreground="{ThemeResource BusterTextSecondaryBrush}" />
                                 </StackPanel>
                             </Border>
 
@@ -1945,7 +2019,7 @@
                                         <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                             <FontIcon Glyph="&#xE895;" FontSize="14" Foreground="{ThemeResource BusterAccentBrush}" />
                                             <TextBlock x:Name="SectionUpdatesTitle"
-                                                       Text="Обновления и ядра (v2.2)"
+                                                       Text="Обновления и ядра (v2.3)"
                                                        FontFamily="{StaticResource BusterDisplayFont}"
                                                        FontWeight="Normal"
                                                        FontSize="13"
@@ -1972,7 +2046,7 @@
                                     </Grid>
 
                                     <TextBlock x:Name="UpdateStatusText"
-                                               Text="Установлена актуальная версия клиента v2.2"
+                                               Text="Установлена актуальная версия клиента v2.3"
                                                FontFamily="{StaticResource BusterBodyFont}"
                                                FontWeight="Normal"
                                                TextWrapping="Wrap"
@@ -2037,6 +2111,8 @@
                                         <Button x:Name="DiagFlushDnsBtn" Grid.Row="1" Grid.Column="0" Style="{StaticResource BusterSecondaryButtonStyle}" HorizontalAlignment="Stretch" CornerRadius="10" FontSize="11" Padding="10,8" Content="Сброс DNS / WinINET" Click="OnFlushDnsClicked" />
                                         <Button x:Name="DiagCleanKsBtn" Grid.Row="1" Grid.Column="1" Style="{StaticResource BusterSecondaryButtonStyle}" HorizontalAlignment="Stretch" CornerRadius="10" FontSize="11" Padding="10,8" Content="Сброс Kill Switch" Click="OnCleanKillSwitchClicked" />
                                     </Grid>
+                                    <Button x:Name="ExportZipButton" Style="{StaticResource BusterSecondaryButtonStyle}"
+                                            Padding="12,8" CornerRadius="10" FontSize="12" HorizontalAlignment="Stretch" />
 
                                     <Border Padding="12,10"
                                             CornerRadius="10"
