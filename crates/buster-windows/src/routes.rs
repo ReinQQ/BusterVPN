@@ -302,13 +302,39 @@ fn with_interfaces<T>(read: impl FnOnce(&[MIB_IF_ROW2]) -> T) -> Result<T, Windo
     Ok(read(rows))
 }
 
+fn is_detached(
+    status: windows::Win32::NetworkManagement::Ndis::IF_OPER_STATUS,
+    bindings: [windows::Win32::Foundation::WIN32_ERROR; 2],
+) -> bool {
+    use windows::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows::Win32::NetworkManagement::Ndis::{IfOperStatusDown, IfOperStatusNotPresent};
+    (status == IfOperStatusDown || status == IfOperStatusNotPresent) && bindings == [ERROR_NOT_FOUND; 2]
+}
+
+fn detached_wintun(row: &MIB_IF_ROW2) -> bool {
+    use windows::Win32::NetworkManagement::IpHelper::{GetIpInterfaceEntry, MIB_IPINTERFACE_ROW};
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    // GetIfTable2 can retain a Wintun row long after netsh lost both IP interfaces.
+    let bindings = [AF_INET, AF_INET6].map(|family| {
+        let mut ip = MIB_IPINTERFACE_ROW {
+            Family: family,
+            InterfaceIndex: row.InterfaceIndex,
+            ..Default::default()
+        };
+        // SAFETY: ip is an initialized, writable row with the requested family and interface index.
+        unsafe { GetIpInterfaceEntry(&mut ip) }
+    });
+    is_detached(row.OperStatus, bindings)
+}
+
 fn tun_interfaces() -> Result<Vec<(u32, String)>, WindowsError> {
     with_interfaces(|rows| {
         rows.iter()
             .filter_map(|row| {
                 let len = row.Alias.iter().position(|&c| c == 0)?;
                 let alias = String::from_utf16_lossy(&row.Alias[..len]);
-                (alias == "BusterVPN_TUN" || alias == "BusterVPN")
+                ((alias == "BusterVPN_TUN" || alias == "BusterVPN") && !detached_wintun(row))
                     .then_some((row.InterfaceIndex, alias))
             })
             .collect()
@@ -506,6 +532,19 @@ mod tests {
         ]), None);
         assert_eq!(active_tun_octets(&[row("BusterVPN_TUN", IfOperStatusUp)]), Some((200, 100)));
         with_interfaces(|rows| assert!(!rows.is_empty())).unwrap();
+    }
+
+    #[test]
+    fn only_unbound_down_interfaces_are_stale() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NOT_FOUND, NO_ERROR};
+        use windows::Win32::NetworkManagement::Ndis::{IfOperStatusDown, IfOperStatusUp};
+        let absent = [ERROR_NOT_FOUND; 2];
+        assert!(is_detached(IfOperStatusDown, absent));
+        assert!(!is_detached(IfOperStatusUp, absent));
+        for result in [NO_ERROR, ERROR_ACCESS_DENIED] {
+            assert!(!is_detached(IfOperStatusDown, [ERROR_NOT_FOUND, result]));
+            assert!(!is_detached(IfOperStatusDown, [result, ERROR_NOT_FOUND]));
+        }
     }
 
     #[test]

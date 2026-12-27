@@ -25,17 +25,27 @@ use buster_windows::{
     SessionJournal, TunBypassRoute,
 };
 
+mod logging;
 mod traffic;
+mod watchdog;
+
+use buster_windows::diagnostics_bundle::redact_log;
+use watchdog::SessionCore;
+
+// WinUI drops the oldest entries beyond kMaxLogLines.
+const LOG_CAPACITY: usize = 400;
 
 #[derive(Default)]
 struct ServiceState {
     status: ConnectionStatus,
     active_profile: Option<String>,
     connected_at: Option<chrono::DateTime<Utc>>,
-    core_process: Option<CoreProcessManager>,
-    sidecar_process: Option<CoreProcessManager>,
+    core_process: Option<SessionCore>,
+    sidecar_process: Option<SessionCore>,
     active_bypass_route: Option<TunBypassRoute>,
-    recent_logs: Vec<LogLine>,
+    recent_logs: std::collections::VecDeque<LogLine>,
+    last_crash: Option<LogLine>,
+    tunnel_error: Option<String>,
     tun_enabled: bool,
     kill_switch_enabled: bool,
     http_port: Option<u16>,
@@ -47,6 +57,35 @@ struct ServiceState {
 }
 
 impl ServiceState {
+    fn push_log(&mut self, mut line: LogLine) {
+        // Reserve space for timestamps, metadata and framing. A JSON escape uses at most six bytes.
+        const TEXT_BUDGET: usize = MAX_IPC_RECORD_BYTES / LOG_CAPACITY - 256;
+        if line.text.len() > TEXT_BUDGET
+            || (line.text.len() >= TEXT_BUDGET / 6
+                && serde_json::to_string(&line.text).is_ok_and(|s| s.len() > TEXT_BUDGET))
+        {
+            line.text = "[oversized core log record omitted]".into();
+        }
+        if self.recent_logs.len() >= LOG_CAPACITY {
+            self.recent_logs.pop_front();
+        }
+        self.recent_logs.push_back(line);
+    }
+
+    fn logs(&self) -> Vec<LogLine> {
+        let mut lines: Vec<_> = self.recent_logs.iter().cloned().collect();
+        if let Some(crash) = &self.last_crash {
+            if !lines.contains(crash) {
+                if lines.len() == LOG_CAPACITY {
+                    lines[0] = crash.clone();
+                } else {
+                    lines.insert(0, crash.clone());
+                }
+            }
+        }
+        lines
+    }
+
     fn snapshot(&self) -> ServiceConfig {
         ServiceConfig {
             auto_connect_on_boot: self.auto_connect_on_boot,
@@ -69,6 +108,7 @@ impl ServiceState {
             .context("Session ID exhausted")?;
         let (tx, rx) = watch::channel(());
         self.traffic = Default::default();
+        self.tunnel_error = None;
         self.cancel = Some(tx);
         Ok((self.session_id, rx))
     }
@@ -159,6 +199,9 @@ impl ServiceContext {
             warn!("Startup network cleanup: {e}");
         }
 
+        let dir = self.program_data_dir.join("logs");
+        let crash = tokio::task::spawn_blocking(move || logging::last_crash(&dir)).await;
+        self.state.lock().await.last_crash = crash.unwrap_or_default();
         let cfg = self.load_config().await;
         let mut st = self.state.lock().await;
         st.auto_connect_on_boot = cfg.auto_connect_on_boot;
@@ -196,7 +239,9 @@ impl ServiceContext {
             session
         };
 
+        info!(session_id, tun = params.tun_enabled, sidecar = params.sidecar_config.is_some(), "Connecting");
         if let Err(e) = self.execute_connect(&params, session_id).await {
+            error!(session_id, "Connect failed: {e:#}");
             if let Err(cleanup) = self
                 .cleanup_tunnel_resources(ConnectionStatus::Disconnected)
                 .await
@@ -227,6 +272,7 @@ impl ServiceContext {
             }
             return Err(e);
         }
+        info!(session_id, "Tunnel connected");
         Ok(())
     }
 
@@ -357,7 +403,7 @@ impl ServiceContext {
                 }
             }
 
-            let mut sc = CoreProcessManager::spawn_core_with_workdir(
+            let sc = CoreProcessManager::spawn_core_with_workdir(
                 &xray_exe,
                 sidecar_args,
                 job.clone(),
@@ -366,35 +412,18 @@ impl ServiceContext {
             .context("Failed to spawn xray.exe sidecar detour")?;
 
             let sc_pid = sc.pid();
-            let (sc_tx, mut sc_rx) = tokio::sync::mpsc::channel::<LogLine>(200);
-            sc.start_log_streaming(sc_tx);
-
-            let state_clone = self.state.clone();
-            tokio::spawn(async move {
-                while let Some(line) = sc_rx.recv().await {
-                    let mut st = state_clone.lock().await;
-                    if !st.is_current(session_id) {
-                        break;
-                    }
-                    if st.recent_logs.len() >= 400 {
-                        st.recent_logs.remove(0);
-                    }
-                    st.recent_logs.push(line);
-                }
-            });
-
-            let ready = wait_for_sidecar_ready(&mut sc, sidecar_port).await;
+            let mut sc = SessionCore::capture(sc, &self.state, session_id, "xray.exe");
+            let ready = wait_for_sidecar_ready(&mut sc.process, sidecar_port).await;
             self.state.lock().await.sidecar_process = Some(sc);
             ready.context("xray.exe sidecar failed readiness check")?;
             self.session_journal.record(sc_pid, &xray_exe)?;
         }
 
-        let mut core = CoreProcessManager::spawn_core_with_workdir(&core_exe, core_args, job, &working_dir)
+        let core = CoreProcessManager::spawn_core_with_workdir(&core_exe, core_args, job, &working_dir)
             .with_context(|| format!("Failed to spawn core process at {}", core_exe.display()))?;
 
         let pid = core.pid();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<LogLine>(200);
-        core.start_log_streaming(tx);
+        let core = SessionCore::capture(core, &self.state, session_id, "sing-box.exe");
         self.state.lock().await.core_process = Some(core);
         self.session_journal.record(pid, &core_exe)?;
 
@@ -404,19 +433,6 @@ impl ServiceContext {
                 .context("Failed to activate Windows Firewall Kill Switch")?;
         }
 
-        let state = self.state.clone();
-        tokio::spawn(async move {
-            while let Some(line) = rx.recv().await {
-                let mut st = state.lock().await;
-                if !st.is_current(session_id) {
-                    break;
-                }
-                if st.recent_logs.len() >= 400 {
-                    st.recent_logs.remove(0);
-                }
-                st.recent_logs.push(line);
-            }
-        });
         Ok(())
     }
 
@@ -484,81 +500,7 @@ impl ServiceContext {
                     _ = cancel.changed() => return,
                     guard = watchdog_ctx.transition.lock() => guard,
                 };
-                let crash_report: Option<(String, String)> = {
-                    let mut st = watchdog_ctx.state.lock().await;
-                    if !st.is_current(session_id) || st.status != ConnectionStatus::Connected {
-                        return;
-                    }
-
-                    let mut crashed: Option<(String, String)> = None;
-                    if let Some(ref mut core) = st.core_process {
-                        match core.try_wait() {
-                            Ok(Some(status)) => {
-                                crashed = Some((
-                                    format!("sing-box.exe (PID {}) exited unexpectedly with {}", core.pid(), status),
-                                    core.recent_stderr(),
-                                ));
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                crashed = Some((
-                                    format!("sing-box.exe (PID {}) handle check failed: {}", core.pid(), e),
-                                    core.recent_stderr(),
-                                ));
-                            }
-                        }
-                    }
-                    if crashed.is_none() {
-                        if let Some(ref mut sidecar) = st.sidecar_process {
-                            match sidecar.try_wait() {
-                                Ok(Some(status)) => {
-                                    crashed = Some((
-                                        format!("xray.exe (PID {}) exited unexpectedly with {}", sidecar.pid(), status),
-                                        sidecar.recent_stderr(),
-                                    ));
-                                }
-                                Ok(None) => {}
-                                Err(e) => {
-                                    crashed = Some((
-                                        format!("xray.exe (PID {}) handle check failed: {}", sidecar.pid(), e),
-                                        sidecar.recent_stderr(),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some((ref reason, ref stderr)) = crashed {
-                        if st.recent_logs.len() >= 400 {
-                            st.recent_logs.remove(0);
-                        }
-                        let msg = if stderr.is_empty() {
-                            reason.clone()
-                        } else {
-                            format!("{} | stderr: {}", reason, stderr)
-                        };
-                        st.recent_logs.push(LogLine {
-                            timestamp: Utc::now(),
-                            level: LogLevel::Error,
-                            stream: LogStream::Stderr,
-                            text: msg,
-                        });
-                    }
-                    crashed
-                };
-
-                if let Some((reason, stderr)) = crash_report {
-                    if stderr.is_empty() {
-                        error!("{}", reason);
-                    } else {
-                        error!("{} | stderr: {}", reason, stderr);
-                    }
-                    if let Err(e) = watchdog_ctx
-                        .cleanup_tunnel_resources(ConnectionStatus::Error)
-                        .await
-                    {
-                        error!("Watchdog cleanup failed: {e:#}");
-                    }
+                if watchdog_ctx.check_cores(session_id).await {
                     break;
                 }
             }
@@ -568,6 +510,7 @@ impl ServiceContext {
     // All callers hold transition. Status reads never wait for OS teardown.
     async fn cleanup_tunnel_resources(&self, target: ConnectionStatus) -> Result<()> {
         let mut st = self.state.lock().await;
+        info!(session_id = st.session_id, ?target, "Tunnel teardown");
         st.cancel_session();
         st.status = ConnectionStatus::Disconnecting;
         let mut core = st.core_process.take();
@@ -577,11 +520,21 @@ impl ServiceContext {
         drop(st);
 
         let mut errors = Vec::new();
-        for (name, child) in [("sing-box", &mut core), ("xray", &mut sidecar)] {
-            if let Some(child) = child {
-                if let Err(e) = child.terminate().await {
+        for child in [&mut core, &mut sidecar].into_iter().flatten() {
+            let name = child.name;
+            let pid = child.process.pid();
+            let result = child.process.terminate().await;
+            let outcome = match result {
+                Ok(()) => "stopped",
+                Err(e) => {
                     errors.push(format!("{name}: {e}"));
+                    "termination failed"
                 }
+            };
+            if target == ConnectionStatus::Error {
+                let text = format!("[watchdog] sibling {name} (pid={pid}) {outcome}");
+                info!("{text}");
+                self.state.lock().await.push_log(LogLine::new(text, LogStream::Stderr, LogLevel::Info));
             }
         }
         drop((core, sidecar));
@@ -639,8 +592,19 @@ impl ServiceContext {
         st.http_port = None;
         if !errors.is_empty() {
             st.status = ConnectionStatus::Error;
-            bail!("{}", errors.join("; "));
+            let details = redact_log(&errors.join("; "));
+            let text = format!("[cleanup] {details}");
+            error!("{text}");
+            if target != ConnectionStatus::Error {
+                st.tunnel_error = Some(text.clone());
+            }
+            st.push_log(LogLine::new(text, LogStream::Stderr, LogLevel::Error));
+            bail!("{details}");
         }
+        if target == ConnectionStatus::Disconnected {
+            st.tunnel_error = None;
+        }
+        info!(?target, "Tunnel teardown complete");
         st.status = target;
         Ok(())
     }
@@ -668,7 +632,8 @@ impl ServiceContext {
                     status: st.status,
                     active_profile: st.active_profile.clone(),
                     connected_at: st.connected_at,
-                    core_pid: st.core_process.as_ref().map(|c| c.pid()),
+                    core_pid: st.core_process.as_ref().map(|c| c.process.pid()),
+                    tunnel_error: st.tunnel_error.clone(),
                     tun_enabled: st.tun_enabled,
                     kill_switch: st.kill_switch_enabled,
                     auto_connect_on_boot: st.auto_connect_on_boot,
@@ -733,8 +698,7 @@ impl ServiceContext {
                 },
             },
             "GetLogs" => {
-                let st = self.state.lock().await;
-                let logs = st.recent_logs.clone();
+                let logs = self.state.lock().await.logs();
                 IpcResponse {
                     id: req.id,
                     result: serde_json::to_value(logs).ok(),
@@ -802,6 +766,11 @@ async fn run_ipc_server(ctx: ServiceContext, ready: impl FnOnce() -> Result<()>)
                 if first && tokio::time::Instant::now() >= startup_deadline {
                     return Err(e).context("IPC listener startup timed out");
                 }
+                if !first {
+                    warn!("IPC listener recreation failed, retrying: {e}");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
                 let another_instance = is_pipe_server_reachable().await;
                 match classify_pipe_create_error(
                     &e,
@@ -862,12 +831,23 @@ async fn run_ipc_server(ctx: ServiceContext, ready: impl FnOnce() -> Result<()>)
             Ok(()) => {
                 tokio::spawn(handle_client_connection(server, ctx.clone()));
             }
-            Err(e) => warn!("Pipe connection failed: {e}"),
+            Err(e) => {
+                warn!("Pipe connection failed: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 }
 
 async fn handle_client_connection(server: NamedPipeServer, ctx: ServiceContext) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{Foundation::HANDLE, System::Pipes::GetNamedPipeClientProcessId};
+
+    let mut pid = 0;
+    // SAFETY: server owns this connected pipe for the call and pid is a writable u32.
+    let client_pid = unsafe { GetNamedPipeClientProcessId(HANDLE(server.as_raw_handle()), &mut pid) }
+        .ok()
+        .map(|()| pid);
     let (reader, mut writer) = tokio::io::split(server);
     let mut buf_reader = BufReader::new(reader);
 
@@ -901,7 +881,12 @@ async fn handle_client_connection(server: NamedPipeServer, ctx: ServiceContext) 
         if !trimmed.is_empty() {
             let req: Result<IpcRequest, _> = serde_json::from_str(trimmed);
             let resp = match req {
-                Ok(r) => ctx.handle_ipc(r).await,
+                Ok(r) => {
+                    if matches!(r.method.as_str(), "ConnectTunnel" | "DisconnectTunnel" | "StopService") {
+                        info!(?client_pid, method = %r.method, "IPC control request");
+                    }
+                    ctx.handle_ipc(r).await
+                }
                 Err(e) => IpcResponse {
                     id: 0,
                     result: None,
@@ -957,36 +942,32 @@ async fn async_main(
         _ = stopping.wait_for(|requested| *requested) => Ok(()),
         result = run_ipc_server(ctx.clone(), ready) => result,
     };
-    stop.send_replace(true);
-    let cleanup = ctx.do_disconnect().await;
-    match (result, cleanup) {
-        (Err(server), Err(teardown)) => bail!("IPC: {server:#}; shutdown: {teardown:#}"),
-        (server, teardown) => server.and(teardown),
+    let requested = stop.send_replace(true);
+    shutdown_result(requested, result, ctx.do_disconnect().await)
+}
+
+fn shutdown_result(requested: bool, listener: Result<()>, cleanup: Result<()>) -> Result<()> {
+    if let Err(e) = cleanup {
+        warn!("Shutdown cleanup incomplete: {e:#}");
     }
+    if requested {
+        if let Err(e) = listener {
+            warn!("IPC closed during stop: {e:#}");
+        }
+        return Ok(());
+    }
+    listener
+}
+
+fn service_exit_code(result: &Result<()>) -> windows_service::service::ServiceExitCode {
+    windows_service::service::ServiceExitCode::Win32(u32::from(result.is_err()))
 }
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let is_console = args.iter().any(|a| a == "--console");
 
-    let guard = if is_console {
-        let (non_blocking, guard) = tracing_appender::non_blocking(std::io::stdout());
-        tracing_subscriber::fmt()
-            .with_env_filter("info")
-            .with_writer(non_blocking)
-            .init();
-        Some(guard)
-    } else {
-        let log_dir = buster_core::assets::service_data_dir().join("logs");
-        let _ = std::fs::create_dir_all(&log_dir);
-        let file_appender = tracing_appender::rolling::daily(&log_dir, "service.log");
-        let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-        tracing_subscriber::fmt()
-            .with_env_filter("info")
-            .with_writer(non_blocking)
-            .init();
-        Some(guard)
-    };
+    let guard = logging::init(is_console);
 
     info!("BusterVPNService starting (version {})", env!("CARGO_PKG_VERSION"));
 
@@ -1102,13 +1083,9 @@ fn my_service_main(_arguments: Vec<OsString>) {
     if let Err(e) = &svc_res {
         error!("Service failed: {e:#}");
     }
-    let exit_code = if svc_res.is_ok() {
-        ServiceExitCode::Win32(0)
-    } else {
-        ServiceExitCode::Win32(1)
-    };
-
-    let _ = status_handle.set_service_status(ServiceStatus {
+    let exit_code = service_exit_code(&svc_res);
+    info!(?exit_code, "Reporting SERVICE_STOPPED");
+    if let Err(e) = status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::Stopped,
         controls_accepted: ServiceControlAccept::empty(),
@@ -1116,12 +1093,38 @@ fn my_service_main(_arguments: Vec<OsString>) {
         checkpoint: 0,
         wait_hint: Duration::default(),
         process_id: None,
-    });
+    }) {
+        error!("Cannot report SERVICE_STOPPED: {e}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaped_log_ring_fits_one_ipc_response() {
+        let mut st = ServiceState::default();
+        for _ in 0..LOG_CAPACITY {
+            st.push_log(LogLine::classify("\0".repeat(900), LogStream::Stderr));
+        }
+        let response = json!({"id": u64::MAX, "result": st.logs(), "error": null});
+        assert!(serde_json::to_vec(&response).unwrap().len() < MAX_IPC_RECORD_BYTES);
+    }
+
+    #[test]
+    fn requested_stop_is_success_even_when_netsh_or_pipe_failed() {
+        use windows_service::service::ServiceExitCode;
+        for listener in [Ok(()), Err(anyhow::anyhow!("accept cancelled"))] {
+            let cleanup = Err(anyhow::anyhow!("netsh admin=disable: exit code: 1"));
+            assert_eq!(
+                service_exit_code(&shutdown_result(true, listener, cleanup)),
+                ServiceExitCode::Win32(0)
+            );
+        }
+        let failure = shutdown_result(false, Err(anyhow::anyhow!("listener startup")), Ok(()));
+        assert_eq!(service_exit_code(&failure), ServiceExitCode::Win32(1));
+    }
 
     fn test_params() -> ConnectTunnelParams {
         serde_json::from_value(json!({

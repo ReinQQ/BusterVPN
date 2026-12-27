@@ -1,5 +1,5 @@
-﻿; Standalone NSIS installer for BusterVPN v2.3 (native WinUI 3 client).
-; Expects staged files in STAGE_DIR (default: $%TEMP%\BusterVPN-v2.3-stage).
+﻿; Standalone NSIS installer for BusterVPN v2.3.1 (native WinUI 3 client).
+; Expects staged files in STAGE_DIR (default: $%TEMP%\BusterVPN-v2.3.1-stage).
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -10,13 +10,13 @@ SetCompressorDictSize 32
 !include "x64.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.3"
+  !define APP_VERSION "2.3.1"
 !endif
 !ifndef VI_PRODUCT_VERSION
-  !define VI_PRODUCT_VERSION "2.3.0.0"
+  !define VI_PRODUCT_VERSION "2.3.1.0"
 !endif
 !ifndef STAGE_DIR
-  !define STAGE_DIR "$%TEMP%\BusterVPN-v2.3-stage"
+  !define STAGE_DIR "$%TEMP%\BusterVPN-v2.3.1-stage"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\BusterVPN_Setup_v${APP_VERSION}.exe"
@@ -488,7 +488,7 @@ Section "Main" SEC_MAIN
   !insertmacro _PurgeUninstallRegKeys
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
 
-  ; 4. Copy fresh staged v2.3 application payload (excluding debug/dev/log artifacts).
+  ; 4. Copy fresh staged v2.3.1 application payload (excluding debug/dev/log artifacts).
   SetOutPath "$INSTDIR"
   ; InstallPayload includes buster-updater.exe, service, WinAppSDK, assets and cores.
   !insertmacro InstallPayload
@@ -525,7 +525,7 @@ Section "Main" SEC_MAIN
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoRepair" 1
 
-  ; 8. Refresh Windows shell icon cache so crisp v2.3 icons appear immediately.
+  ; 8. Refresh Windows shell icon cache so crisp v2.3.1 icons appear immediately.
   !insertmacro _RefreshShellIconCache
 SectionEnd
 

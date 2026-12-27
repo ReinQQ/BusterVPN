@@ -26,7 +26,7 @@ fn partial_bundle_reports_missing_and_refuses_overwrite() -> Result<()> {
     fs::write(dir.join("winui_startup.log"), "startup error 1060")?;
     fs::write(dir.join("settings.json"), r#"{"password":"broken"#)?;
     let path = dir.join("logs/report.zip");
-    let result = write_bundle(&dir, &dir, &path, offline())?;
+    let result = write_bundle(&dir, &dir.join("runtime"), &path, offline())?;
     assert_eq!(
         result.included,
         ["winui_startup.log", "environment.json", "manifest.txt"]
@@ -34,12 +34,12 @@ fn partial_bundle_reports_missing_and_refuses_overwrite() -> Result<()> {
     let mut zip = ZipArchive::new(File::open(&path)?)?;
     let mut manifest = String::new();
     zip.by_name("manifest.txt")?.read_to_string(&mut manifest)?;
-    assert_eq!(result.missing.len(), 6);
+    assert_eq!(result.missing.len(), 8);
     for name in result.missing {
         assert!(manifest.contains(name));
     }
     assert!(manifest.contains("GetLogs unavailable"));
-    assert!(write_bundle(&dir, &dir, &path, offline()).is_err());
+    assert!(write_bundle(&dir, &dir.join("runtime"), &path, offline()).is_err());
     drop(zip);
     fs::remove_dir_all(dir)?;
     Ok(())
@@ -49,6 +49,7 @@ fn partial_bundle_reports_missing_and_refuses_overwrite() -> Result<()> {
 fn every_zip_entry_is_sanitized() -> Result<()> {
     let dir = fixture("secrets")?;
     fs::create_dir(dir.join("logs"))?;
+    fs::create_dir(dir.join("runtime"))?;
     let link = "https://subscription.example/path/CANARY?token=CANARY";
     let config = json!({
         "password":"CANARY with spaces", "url":link, "private_key":"CANARY",
@@ -64,7 +65,7 @@ fn every_zip_entry_is_sanitized() -> Result<()> {
     });
     for name in [
         "settings.json",
-        "singbox_config.json",
+        "runtime/singbox_config.json",
         "logs/last_update_result.json",
     ] {
         fs::write(dir.join(name), serde_json::to_vec(&config)?)?;
@@ -78,6 +79,8 @@ CANARY"
 12345678-9abc-4def-8123-a123456789ab"#
     );
     fs::write(dir.join("winui_startup.log"), &log)?;
+    fs::write(dir.join("logs/service.log"), &log)?;
+    fs::write(dir.join("logs/service.log.1"), &log)?;
     fs::write(
         dir.join("logs/updater.log"),
         json!({"message":log,"password":"quoted \" CANARY string"}).to_string(),
@@ -85,7 +88,7 @@ CANARY"
     let mut service = offline();
     service.logs = Some(vec![LogLine::new(log, LogStream::Stderr, LogLevel::Error)]);
     let path = dir.join("out.zip");
-    let result = write_bundle(&dir, &dir, &path, service)?;
+    let result = write_bundle(&dir, &dir.join("runtime"), &path, service)?;
     assert_eq!(result.missing, ["conflicts.json"]);
     let mut zip = ZipArchive::new(File::open(&path)?)?;
     assert_eq!(zip.len(), result.included.len());
@@ -154,6 +157,7 @@ fn text_masks_all_link_schemes_and_credential_forms() -> Result<()> {
         "private_key",
         "publicKey",
         "shortId",
+        "short_key",
         "preshared_key",
         "pre_shared_key",
         "sid",
@@ -167,5 +171,31 @@ fn text_masks_all_link_schemes_and_credential_forms() -> Result<()> {
             "{key}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn restarted_service_keeps_disk_trace_with_empty_ipc_logs() -> Result<()> {
+    let dir = fixture("restart")?;
+    fs::create_dir(dir.join("logs"))?;
+    let trace = "[watchdog] xray.exe (pid=123) exited unexpectedly with code 2 (0x00000002)";
+    fs::write(dir.join("logs/service.log.1"), trace)?;
+    fs::write(dir.join("logs/service.log"), "restarted")?;
+    let mut service = offline();
+    service.logs = Some(vec![]);
+    let path = dir.join("out.zip");
+    write_bundle(&dir, &dir.join("runtime"), &path, service)?;
+    let mut zip = ZipArchive::new(File::open(&path)?)?;
+    for (name, expected) in [
+        ("service_logs.json", "[]"),
+        ("service.log.1", trace),
+        ("service.log", "restarted"),
+    ] {
+        let mut text = String::new();
+        zip.by_name(name)?.read_to_string(&mut text)?;
+        assert_eq!(text.trim(), expected);
+    }
+    drop(zip);
+    fs::remove_dir_all(dir)?;
     Ok(())
 }

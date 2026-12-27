@@ -3209,7 +3209,10 @@ void MainWindow::ApplyStatusToUi(const std::string& status, const std::string& a
     }
 
     if (EqualsIgnoreCase(status, "error") && !EqualsIgnoreCase(prevStatus, "error")) {
-        trayAndHotkey_.ShowNotification(s.tunnelErrorTitle, s.tunnelErrorBody, true);
+        const std::wstring detail = tunnelError_.empty()
+            ? std::wstring(s.tunnelErrorBody) : ::BusterVPN::Utf8ToWide(tunnelError_);
+        trayAndHotkey_.ShowNotification(s.tunnelErrorTitle, detail, true);
+        ShowErrorW(detail);
     } else if (EqualsIgnoreCase(prevStatus, "connected") &&
                EqualsIgnoreCase(status, "disconnected") &&
                !actionInFlight_.load()) {
@@ -3674,6 +3677,7 @@ void MainWindow::PollServiceStatus() {
             const auto status = offline ? std::string("disconnected") : ToUtf8(obj.GetNamedString(L"status"));
             const bool connected = EqualsIgnoreCase(status, "connected");
             self->statusKnown_ = true;
+            self->tunnelError_ = SafeJsonString(obj, L"tunnel_error");
             self->serviceKillSwitchActive_ = obj.GetNamedBoolean(L"kill_switch", false);
             const auto port = Counter(obj, L"http_port");
             self->activeHttpPort_ = connected && port <= 65535 ? static_cast<uint16_t>(port) : 0;

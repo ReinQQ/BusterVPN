@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncRead, BufReader};
+use crate::ipc::{read_bounded_line, BoundedReadError};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::Sender;
 use windows::Win32::Foundation::HANDLE;
@@ -20,6 +21,53 @@ const LEGACY_RUNTIME_FILES: [&str; 4] = [
 ];
 
 const MAX_STDERR_LINES: usize = 50;
+const MAX_CORE_LINE: usize = 16 * 1024;
+
+async fn pump(
+    pipe: impl AsyncRead + Unpin,
+    stream: LogStream,
+    sender: Sender<LogLine>,
+    stderr: Option<Arc<StdMutex<Vec<String>>>>,
+) {
+    let mut reader = BufReader::new(pipe);
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_CORE_LINE).await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(BoundedReadError::InvalidUtf8(e)) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            Err(BoundedReadError::Oversized { .. }) => {
+                // Discard the rest in bounded chunks without exposing fragments of credentials.
+                loop {
+                    match read_bounded_line(&mut reader, MAX_CORE_LINE).await {
+                        Err(BoundedReadError::Oversized { .. }) => continue,
+                        Err(BoundedReadError::Io(e)) => {
+                            tracing::warn!(?stream, "Core pipe discard failed: {e}");
+                            return;
+                        }
+                        _ => break,
+                    }
+                }
+                "[oversized core log record omitted]".into()
+            }
+            Err(e) => {
+                tracing::warn!(?stream, "Core pipe read failed: {e}");
+                break;
+            }
+        };
+        if let Some(buffer) = &stderr {
+            if let Ok(mut tail) = buffer.lock() {
+                if tail.len() >= MAX_STDERR_LINES {
+                    tail.remove(0);
+                }
+                tail.push(line.clone());
+            }
+        }
+        // Keep draining even when the session consumer has already gone away.
+        if !sender.is_closed() {
+            let _ = sender.send(LogLine::classify(line, stream)).await;
+        }
+    }
+}
 
 /// Synchronizes core executables and routing databases into `runtime_dir`,
 /// checking shared asset paths before caller-supplied fallbacks,
@@ -202,36 +250,10 @@ impl CoreProcessManager {
     /// Starts non-blocking asynchronous streaming of stdout and stderr into the provided channel.
     pub fn start_log_streaming(&mut self, sender: Sender<LogLine>) {
         if let Some(stdout) = self.child.stdout.take() {
-            let tx = sender.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let log = LogLine::classify(line, LogStream::Stdout);
-                    if tx.send(log).await.is_err() {
-                        break;
-                    }
-                }
-            });
+            tokio::spawn(pump(stdout, LogStream::Stdout, sender.clone(), None));
         }
-
         if let Some(stderr) = self.child.stderr.take() {
-            let tx = sender;
-            let stderr_buf = self.recent_stderr.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Ok(mut buf) = stderr_buf.lock() {
-                        if buf.len() >= MAX_STDERR_LINES {
-                            buf.remove(0);
-                        }
-                        buf.push(line.clone());
-                    }
-                    let log = LogLine::classify(line, LogStream::Stderr);
-                    if tx.send(log).await.is_err() {
-                        break;
-                    }
-                }
-            });
+            tokio::spawn(pump(stderr, LogStream::Stderr, sender, Some(self.recent_stderr.clone())));
         }
     }
 
@@ -318,6 +340,18 @@ pub fn is_pid_running(pid: u32) -> bool {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn malformed_output_does_not_close_pipe_or_hide_final_panic() {
+        let mut bytes = vec![b'x'; MAX_CORE_LINE * 2];
+        bytes.extend_from_slice(b"\n\xff\npanic: final frame");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        pump(bytes.as_slice(), LogStream::Stderr, tx, None).await;
+        assert!(rx.recv().await.unwrap().text.contains("oversized"));
+        assert_eq!(rx.recv().await.unwrap().text, "\u{fffd}");
+        assert_eq!(rx.recv().await.unwrap().text, "panic: final frame");
+        assert!(rx.recv().await.is_none());
+    }
 
     #[test]
     fn test_spawn_nonexistent_exe_fails_gracefully() {

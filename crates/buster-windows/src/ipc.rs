@@ -222,6 +222,8 @@ pub struct ServiceStatusReport {
     pub connected_duration_secs: u64,
     #[serde(default)]
     pub telemetry_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

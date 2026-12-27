@@ -6,8 +6,8 @@
 
 namespace BusterVPN {
 
-inline constexpr wchar_t AppVersion[] = L"2.3";
-inline constexpr wchar_t AppVersionBadge[] = L"v2.3";
+inline constexpr wchar_t AppVersion[] = L"2.3.1";
+inline constexpr wchar_t AppVersionBadge[] = L"v2.3.1";
 
 enum class AppLang {
     Ru = 0,

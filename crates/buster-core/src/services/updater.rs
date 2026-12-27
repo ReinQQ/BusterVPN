@@ -10,7 +10,7 @@ use tracing::{info, warn};
 
 pub const PRIMARY_MANIFEST_URL: &str = "https://vpn.buster.gripe/updates/manifest.json";
 pub const FALLBACK_MANIFEST_URL: &str = "https://buster.gripe/updates/manifest.json";
-pub const CURRENT_VERSION: &str = "2.3";
+pub const CURRENT_VERSION: &str = "2.3.1";
 
 fn manifest_components(manifest: Option<&UpdateManifest>) -> impl Iterator<Item = &'static str> {
     let optional = manifest
@@ -112,7 +112,7 @@ impl UpdaterService {
             .no_deflate()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
-            .user_agent("BusterVPN-Updater/2.3");
+            .user_agent("BusterVPN-Updater/2.3.1");
 
         if no_proxy {
             builder = builder.no_proxy();
@@ -324,7 +324,7 @@ impl UpdaterService {
             let bundled_default_hash = bundled_hash(name);
 
             // Only enforce remote manifest hashes when the remote manifest is for the current or newer version;
-            // an older published manifest (e.g. 1.6.1 vs local 2.3) must never flag newer bundled SRS files as outdated.
+            // an older published manifest (e.g. 1.6.1 vs local 2.3.1) must never flag newer bundled SRS files as outdated.
             let expected_hash = if manifest_is_current_or_newer {
                 manifest
                     .as_ref()
@@ -947,8 +947,10 @@ mod tests {
 
     #[test]
     fn test_current_version() {
-        assert_eq!(CURRENT_VERSION, "2.3");
-        assert_eq!(parse_version_tuple(CURRENT_VERSION), Some((2, 3, 0)));
+        assert_eq!(CURRENT_VERSION, "2.3.1");
+        assert_eq!(parse_version_tuple(CURRENT_VERSION), Some((2, 3, 1)));
+        assert!(parse_version_tuple(CURRENT_VERSION) > parse_version_tuple("2.3"));
+        assert!(parse_version_tuple(CURRENT_VERSION) > parse_version_tuple("2.2"));
     }
 
     #[test]
@@ -966,7 +968,7 @@ mod tests {
         assert!(parse_version_tuple("2.2.1") > parse_version_tuple("2.2"));
         assert!(parse_version_tuple("2.3") > parse_version_tuple("2.2"));
         assert_eq!(parse_version_tuple("2.3"), parse_version_tuple("2.3.0"));
-        assert!(parse_version_tuple("2.3.1") > parse_version_tuple(CURRENT_VERSION));
+        assert!(parse_version_tuple("2.3.2") > parse_version_tuple(CURRENT_VERSION));
         assert!(parse_version_tuple("2.4") > parse_version_tuple(CURRENT_VERSION));
         assert!(parse_version_tuple("2.0.0") > parse_version_tuple("1.6.1"));
     }
@@ -1046,7 +1048,7 @@ mod tests {
             }
         });
         let mut manifest = UpdateManifest {
-            version: "2.3.1".into(),
+            version: "2.3.2".into(),
             download_url: Some(format!("http://{addr}/pinned.zip")),
             sha256: Some(format!("{:x}", Sha256::digest(b"ZIPDATA"))),
             release_notes: None,
@@ -1065,7 +1067,7 @@ mod tests {
             ..Default::default()
         };
         let info = svc.download_client_update_to_dir(&dir, &pin).await?;
-        assert_eq!(info.version, "2.3.1");
+        assert_eq!(info.version, "2.3.2");
         assert_eq!(std::fs::read(&zip)?, b"ZIPDATA");
         let error = svc
             .download_client_update_to_dir(&dir, &pin)

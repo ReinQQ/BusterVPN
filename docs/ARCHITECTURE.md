@@ -1,6 +1,6 @@
 # BusterVPN Architecture Specification
 
-This document defines the architectural contract, subsystem boundaries, IPC communication protocols, process supervision model, and network recovery mechanisms of **BusterVPN v2.3**.
+This document defines the architectural contract, subsystem boundaries, IPC communication protocols, process supervision model, and network recovery mechanisms of **BusterVPN v2.3.1**.
 
 ---
 
@@ -103,17 +103,21 @@ Communication utilizes newline-delimited JSON (`\n`) over `\\.\pipe\BusterVPNSer
 
 Asset discovery checks an absolute `BUSTERVPN_CORES_DIR` override, the executable's `cores` directory and the Program Files installation. Debug builds also search the workspace. Client and service runtime directories are separate.
 
-## 5. Installation and native client updates in v2.3
+## 5. Installation and native client updates in v2.3.1
 
 `winui-cpp/BusterVPN-Setup.nsi` installs the WinUI 3 payload, registers the service and handles upgrades and removal. The default installation directory is `%LOCALAPPDATA%\Programs\BusterVPN`. Both `BusterVPN.exe` and the compatibility entry point `buster-app.exe` ship with the application.
 
-WinUI passes the exact checked version, URL and SHA-256 through the FFI. The client verifies the streamed ZIP and stages both entry points, the service, CLI, FFI, native updater, PRI and five core components. After confirmed VPN disconnect and WinINET restoration, WinUI hands off to a temporary copy of `buster-updater.exe`. Directory write access and SCM rights independently determine elevation.
+WinUI passes the exact checked version, URL and SHA-256 through the FFI. The client verifies the streamed ZIP and stages both entry points, the service, CLI, FFI, native updater, PRI and five required core components. Both v2.3.1 packages also include a sixth file, `cores/geosite-category-ads-all.srs`, which enables AdBlock. After confirmed VPN disconnect and WinINET restoration, WinUI hands off to a temporary copy of `buster-updater.exe`. Directory write access and SCM rights independently determine elevation.
 
 The runner waits for the client process, checks the payload inventory and controls the service through SCM. It backs up replaced files, verifies both entry points and restores the previous running state. Copy, verification and service-start errors initiate rollback. Elevated relaunch uses desktop Explorer. The [update contract](UPDATER_TRANSITION.md) describes the job, results and retained diagnostics.
 
 The legacy transition export remains available to older clients.
 
 ## 6. User storage and diagnostics
+
+When a core exits, the watchdog waits up to 500 ms for its output before stopping the sibling process. It records the executable name, PID, exit code and cleanup outcome. The optional `tunnel_error` field in `GetStatus` lets WinUI distinguish a process exit from a cleanup failure.
+
+The service rotates `%ProgramData%\BusterVPN\logs\service.log` at 2 MiB and retains one backup, `service.log.1`. On startup it restores the latest available watchdog summary for `GetLogs`. The diagnostics ZIP includes both files when available, even if the service cannot answer IPC requests.
 
 The interactive user's DPAPI stores are `profiles.dat` (BVPN1) and `subscriptions.dat` (BVPN2). On first load without a store, the client validates the legacy JSON, writes encrypted data and archives the original. Existing mirrors next to valid encrypted stores are archived too. The timestamped migration backups contain plaintext and must be treated as credentials.
 

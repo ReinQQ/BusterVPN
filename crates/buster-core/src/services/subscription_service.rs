@@ -10,8 +10,8 @@ use base64::Engine;
 use reqwest::header::HeaderMap;
 use std::time::Duration;
 
-pub const APP_VERSION: &str = "2.3";
-pub const USER_AGENT: &str = "BusterVPN/2.3 (Windows NT 10.0; Win64; x64)";
+pub const APP_VERSION: &str = "2.3.1";
+pub const USER_AGENT: &str = "BusterVPN/2.3.1 (Windows NT 10.0; Win64; x64)";
 
 pub struct SubscriptionService {
     client: reqwest::Client,
@@ -265,8 +265,8 @@ mod tests {
 
     #[test]
     fn test_app_version_and_user_agent() {
-        assert_eq!(APP_VERSION, "2.3");
-        assert!(USER_AGENT.contains("2.3"));
+        assert_eq!(APP_VERSION, "2.3.1");
+        assert!(USER_AGENT.contains("2.3.1"));
     }
 
     #[test]

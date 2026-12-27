@@ -22,6 +22,15 @@ use tokio::{runtime::Handle, time::timeout};
 use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
 use zip::{write::SimpleFileOptions, ZipWriter};
 
+/// Sanitize service records before retaining them or writing them to ProgramData.
+pub fn redact_log(input: &str) -> String {
+    static REDACTOR: std::sync::OnceLock<Option<Redactor>> = std::sync::OnceLock::new();
+    match REDACTOR.get_or_init(|| Redactor::new().ok()) {
+        Some(redactor) => redactor.text(input),
+        None => "[redacted]".to_owned(),
+    }
+}
+
 #[derive(Serialize)]
 pub struct DiagnosticsBundle {
     pub path: PathBuf,
@@ -174,7 +183,10 @@ fn write_entries(
         }
         Ok(())
     };
+    let service_logs = runtime.parent().context("missing service root")?.join("logs");
     for (name, source) in [
+        ("service.log", service_logs.join("service.log")),
+        ("service.log.1", service_logs.join("service.log.1")),
         ("winui_startup.log", root.join("winui_startup.log")),
         ("updater.log", root.join("logs/updater.log")),
         (

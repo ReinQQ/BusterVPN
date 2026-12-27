@@ -37,7 +37,7 @@ fn local_endpoint(value: &str) -> bool {
 
 impl Redactor {
     pub(super) fn new() -> Result<Self, regex::Error> {
-        let keys = r"(?:[a-z0-9]+[_-])*(?:uuid|password|passwd|private[-_ ]?key|public[-_ ]?key|short[-_ ]?ids?|pre[-_ ]?shared[-_ ]?key|sid|pbk|sni|server[-_ ]?name|raw[-_ ]?link|token|authorization|auth|secret|credential|psk)";
+        let keys = r"(?:[a-z0-9]+[_-])*(?:uuid|password|passwd|private[-_ ]?key|public[-_ ]?key|short[-_ ]?(?:ids?|keys?)|pre[-_ ]?shared[-_ ]?key|sid|pbk|sni|server[-_ ]?name|raw[-_ ]?link|token|authorization|auth|secret|credential|psk)";
         Ok(Self {
             secret: Regex::new(&format!(r"(?i)^(?:{keys})$"))?,
             assignment: Regex::new(&format!(
@@ -75,6 +75,7 @@ impl Redactor {
                         MASK.to_owned()
                     }
                 } else if word.contains(':')
+                    || word.ends_with(".rs")
                     || word.ends_with(".exe")
                     || word.ends_with(".dll")
                     || word.ends_with(".srs")

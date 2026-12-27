@@ -413,6 +413,7 @@ private:
     bool logsInnerScrollerHooked_{ false };
     std::vector<std::pair<std::string, winrt::Microsoft::UI::Xaml::Controls::Button>> themeTiles_;
     std::string selectedProfileId_;
+    std::string tunnelError_;
     std::string currentStatus_{ "disconnected" };
     std::string activeProfileName_;
     std::string activeThemeId_{ "cyber-indigo" };

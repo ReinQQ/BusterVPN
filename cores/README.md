@@ -1,6 +1,6 @@
 # Core Engine Binaries and Routing Databases
 
-BusterVPN v2.3 acts as an orchestrator and process supervisor for the **sing-box** core, utilizing **Wintun** on Windows and native kernel `/dev/net/tun` on Linux.
+BusterVPN v2.3.1 acts as an orchestrator and process supervisor for the **sing-box** core, utilizing **Wintun** on Windows and native kernel `/dev/net/tun` on Linux.
 
 ## Required Assets
 
@@ -16,7 +16,7 @@ cores/
   geoip-ru.srs      # sing-box compiled binary rule-set for Russian IP ranges
 ```
 
-The Windows v2.3 packages also include [geosite-category-ads-all.srs](https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs) from SagerNet. Place it in `cores/` before packaging. This binary rule set is optional at runtime. Without it, AdBlock is unavailable.
+The Windows v2.3.1 packages also include [geosite-category-ads-all.srs](https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs) from SagerNet. Place it in `cores/` before packaging. This binary rule set is optional at runtime. Without it, AdBlock is unavailable.
 
 ### Linux (x86_64 / aarch64)
 ```text
